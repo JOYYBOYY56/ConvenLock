@@ -61,7 +61,7 @@ Turn on the switch next to **ConvenLock**.
 
 <img src="docs/images/voice.png" width="420" alt="The voice step, with a box for the phrase, the Teach My Voice button and the two questions to allow">
 
-Type any phrase of two or more words and click **Teach My Voice**. Allow the microphone and speech recognition, then say that exact phrase five times, pausing after each one.
+Type a phrase of two or more everyday English words, like "lock my mac". Avoid names and rare words like Jarvis or Omega, because they are often heard wrong. Click **Teach My Voice**. Allow the microphone and speech recognition, then click **Record** and say your phrase. Do this five times.
 
 ## Use it
 
@@ -91,7 +91,19 @@ Open **System Settings > Privacy & Security**, choose the camera, microphone or 
 <details>
 <summary><b>Why does it ask for my password after a restart?</b></summary>
 
-macOS always asks for your password first after a restart. ConvenLock works once you have logged in.
+macOS always asks for your password first after a restart. Type it once, and after that your face and voice work by themselves. Keep **Launch at login** turned on in ConvenLock, or it will not run after a restart.
+</details>
+
+<details>
+<summary><b>It doesn't hear my phrase. What can I do?</b></summary>
+
+Use everyday words, pause before and after the phrase, and turn down music or TV. ConvenLock does not listen in Low Power Mode. If it still fails, click **Teach Again** in the room where you use your Mac.
+</details>
+
+<details>
+<summary><b>I changed my Mac password. What now?</b></summary>
+
+Open ConvenLock and save the new one next to **Mac password**.
 </details>
 
 <details>

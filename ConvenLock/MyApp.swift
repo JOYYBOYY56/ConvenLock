@@ -179,6 +179,7 @@ nonisolated final class VoiceCheck: @unchecked Sendable {
 // 3. only then turn it into words. Nothing leaves this Mac.
 nonisolated struct ListenRules: Sendable {
     var phrase = ""
+    var heardAs: [String] = []     // how this Mac wrote down your phrase while you taught it
     var voice: [Double] = []       // empty while teaching
     var closeEnough = 0.0          // how similar a voice must be before words are checked
     var seconds: ClosedRange<Double> = 0.5...4.5
@@ -189,6 +190,7 @@ nonisolated enum Heard: Sendable {
     case level(Float)
     case words(String, match: Bool, print: [Double], seconds: Double)
     case problem(String)
+    case checking      // a recording ended and is being checked
     case note(String)  // why a recording was not used, while teaching
 }
 
@@ -212,6 +214,9 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
     private var lastBuffer = Date.distantPast
     private var noise: Float = -50
     private var peak: Float = -70
+    private var turn = 0          // ignores late answers from a cancelled check
+    private var recording: Date?  // set while the Record button is in use
+    private var microphone = "microphone"
 
     static func words(_ text: String) -> String {
         text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
@@ -271,8 +276,10 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
                 output.setSampleBufferDelegate(self, queue: self.queue)
                 self.session.addInput(input)
                 self.session.addOutput(output)
+                self.microphone = device.localizedName
             }
             self.running = true
+            self.recording = nil
             self.clip = []
             self.speaking = false
             self.tooLong = false
@@ -280,9 +287,25 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
         }
     }
 
+    // Teaching: record one phrase, from now until you pause
+    func record() {
+        queue.async {
+            self.turn += 1
+            self.task?.cancel()
+            self.task = nil
+            self.busySince = nil
+            self.clip = []
+            self.speaking = false
+            self.peak = -70
+            self.recording = Date()
+        }
+    }
+
     func stop() {
         queue.async {
             self.running = false
+            self.recording = nil
+            self.turn += 1
             self.task?.cancel()
             self.task = nil
             self.busySince = nil
@@ -318,6 +341,20 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
             onHeard?(.level(min(max((level + 55) / 45, 0), 1)))
         }
 
+        if rules.teaching {  // only the Record button records here
+            guard let recording else { return }
+            clip += heard
+            peak = max(peak, level)
+            let spoke = peak > max(-50, noise + 12)
+            if level > peak - 22 { lastLoud = now }
+            let time = now.timeIntervalSince(recording)
+            if time > 5 || (spoke && time > 1.2 && now.timeIntervalSince(lastLoud) > 0.9) {
+                self.recording = nil
+                finishRecording()
+            }
+            return
+        }
+
         if speaking {
             if !tooLong { clip += heard }
             if clip.count > 16_000 * 6 {  // long talk, music or a video is never the phrase
@@ -348,19 +385,56 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
             task?.cancel()
             self.busySince = nil
         }
-        if rules.teaching {
-            if skip || seconds > rules.seconds.upperBound {
-                onHeard?(.note("That was too long. Say only your phrase, then pause"))
-            } else if seconds > 0.25 && seconds < rules.seconds.lowerBound {
-                onHeard?(.note("That was too short. Say the whole phrase"))
-            }
-        }
         guard !skip, busySince == nil, rules.seconds.contains(seconds),
               let print = voiceCheck.voiceprint(sound) else { return }
-        if !rules.teaching {
-            guard VoiceCheck.similarity(print, rules.voice) >= rules.closeEnough else { return }
-        }
+        guard VoiceCheck.similarity(print, rules.voice) >= rules.closeEnough else { return }
         recognize(sound, print, seconds)
+    }
+
+    // Cuts the recording down to the spoken part, then checks the words
+    private func finishRecording() {
+        let sound = clip
+        clip = []
+        let step = 320  // 20 ms
+        let levels = stride(from: 0, to: sound.count - step, by: step).map {
+            Self.loudness(Array(sound[$0..<($0 + step)]))
+        }
+        guard let top = levels.max(), top > -55 else {
+            onHeard?(.note("I can't hear anything from \(microphone). Check it in System Settings, Sound, Input"))
+            return
+        }
+        guard let first = levels.firstIndex(where: { $0 > top - 25 }),
+              let last = levels.lastIndex(where: { $0 > top - 25 }) else { return }
+        let seconds = Double((last - first + 1) * step) / 16_000
+        guard seconds > 0.4 else {
+            onHeard?(.note("That was too short. Click Record, then say the whole phrase"))
+            return
+        }
+        let from = max(first * step - 6_400, 0), to = min((last + 1) * step + 6_400, sound.count)
+        let spoken = Array(sound[from..<to])
+        guard let print = voiceCheck.voiceprint(spoken) else {
+            onHeard?(.note("That recording could not be used. Click Record and try again"))
+            return
+        }
+        onHeard?(.checking)
+        recognize(spoken, print, seconds)
+    }
+
+    // 1.0 means the same letters, so small mistakes by the recognizer are accepted
+    static func alike(_ a: String, _ b: String) -> Double {
+        let x = Array(a.filter { $0 != " " }), y = Array(b.filter { $0 != " " })
+        guard !x.isEmpty, !y.isEmpty else { return 0 }
+        var row = Array(0...y.count)
+        for i in 1...x.count {
+            var corner = row[0]
+            row[0] = i
+            for j in 1...y.count {
+                let above = row[j]
+                row[j] = min(above + 1, row[j - 1] + 1, corner + (x[i - 1] == y[j - 1] ? 0 : 1))
+                corner = above
+            }
+        }
+        return 1 - Double(row[y.count]) / Double(max(x.count, y.count))
     }
 
     private func recognize(_ sound: [Float], _ print: [Double], _ seconds: Double) {
@@ -371,27 +445,42 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
               let target = buffer.floatChannelData?[0] else { return }
         buffer.frameLength = AVAudioFrameCount(total)
         for i in 0..<total { target[i] = 0 }
-        for i in sound.indices { target[padding + i] = sound[i] }
+        // Make quiet recordings louder, so the words are easier to recognize
+        let loudest = sound.reduce(Float(0.001)) { max($0, abs($1)) }
+        let gain = min(max(0.6 / loudest, 1), 20)
+        for i in sound.indices { target[padding + i] = sound[i] * gain }
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = false
-        request.contextualStrings = [rules.phrase]
+        request.contextualStrings = [rules.phrase] + rules.heardAs
         request.append(buffer)
         request.endAudio()
         busySince = Date()
+        turn += 1
+        let current = turn
         task = recognizer?.recognitionTask(with: request) { [weak self] result, error in
-            guard let self, self.running else { return }
+            guard let self, self.running, current == self.turn else { return }
             if let result, result.isFinal {
                 self.busySince = nil
                 // The recognizer may have heard the phrase but ranked another guess first
                 let guesses = result.transcriptions.map { Self.words($0.formattedString) }
                 let phrase = self.rules.phrase
-                let exact = phrase.isEmpty ? nil : guesses.first { " \($0) ".contains(" \(phrase) ") }
-                let text = exact ?? Self.words(result.bestTranscription.formattedString)
-                let match = exact != nil
-                if text.isEmpty, self.rules.teaching {
-                    self.onHeard?(.note("I couldn't make out the words. Say it a little louder"))
+                let wanted = ([phrase] + self.rules.heardAs).filter { !$0.isEmpty }
+                let exact = guesses.first { guess in wanted.contains { " \(guess) ".contains(" \($0) ") } }
+                var text = exact ?? Self.words(result.bestTranscription.formattedString)
+                var match = exact != nil
+                if self.rules.teaching {
+                    if match { text = phrase }
+                    if !match, let near = guesses.max(by: { Self.alike($0, phrase) < Self.alike($1, phrase) }),
+                       Self.alike(near, phrase) >= 0.6, near.contains(" ") {
+                        text = near
+                        match = true
+                    }
+                    if text.isEmpty {
+                        self.onHeard?(.note("I couldn't make out the words. Click Record and say it a little louder"))
+                        return
+                    }
                 }
                 self.onHeard?(.words(text, match: match, print: print, seconds: seconds))
             } else if let error {
@@ -400,7 +489,7 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
                 if message.localizedCaseInsensitiveContains("dictation") {
                     self.onHeard?(.problem(message))
                 } else if self.rules.teaching {
-                    self.onHeard?(.note("I couldn't make out the words. Say it a little louder"))
+                    self.onHeard?(.note("I couldn't make out the words. Click Record and say it a little louder"))
                 }
             }
         }
@@ -475,7 +564,7 @@ final class Monitor: ObservableObject {
     @Published var atLogin = SMAppService.mainApp.status == .enabled
     @Published var status = "Ready"
     @Published var voice = UserDefaults.standard.bool(forKey: "voice")
-    @Published var phrase = UserDefaults.standard.string(forKey: "phrase") ?? ""
+    @Published var phrase = Monitor.firstPhrase()
     @Published var heard = ""
     @Published var activity: [Activity] = Monitor.loadActivity()
     @Published var voiceSamples: [[Double]] = UserDefaults.standard.array(forKey: "voiceprints") as? [[Double]] ?? []
@@ -491,6 +580,11 @@ final class Monitor: ObservableObject {
     @Published var note = ""
     static let shotsNeeded = 12
     private var lessonSeconds: [Double] = []
+    private var lessonWords: [String] = []
+    private var lessonRetries = 0
+    private var recordingID = 0
+    enum Recording { case ready, listening, checking }
+    @Published var recordingNow = Recording.ready
     private var captureStarted = Date.distantPast
     private var captureID = 0
     private var readySince: Date?
@@ -608,6 +702,7 @@ final class Monitor: ObservableObject {
     func finishGuide() {
         guiding = false
         UserDefaults.standard.set(true, forKey: "guided")
+        if !atLogin { HintPanel.post(.login) }
     }
 
     var hasFace: Bool { UserDefaults.standard.array(forKey: "faces2") != nil }
@@ -640,6 +735,26 @@ final class Monitor: ObservableObject {
         return list
     }
 
+    // Things not set up at all yet
+    var unfinished: [Need] {
+        var list: [Need] = []
+        if !hasFace {
+            list.append(Need(id: "face", title: "Set up your face", detail: "It unlocks your Mac.",
+                             button: "Set Up…") { self.openRecorder() })
+        }
+        if voiceSamples.isEmpty {
+            list.append(Need(id: "teach", title: "Teach ConvenLock your voice",
+                             detail: "Until then, your phrase will not lock the Mac.",
+                             button: "Teach…") { self.teachVoice() })
+        }
+        if !atLogin {
+            list.append(Need(id: "login", title: "Turn on Launch at login",
+                             detail: "Otherwise ConvenLock does not run after a restart.",
+                             button: "Turn On") { self.setLogin(true) })
+        }
+        return list
+    }
+
     private func askForCamera(_ next: @escaping @MainActor @Sendable () -> Void) {
         if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined { HintPanel.post(.camera) }
         AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
@@ -657,12 +772,31 @@ final class Monitor: ObservableObject {
     }
 
     // MARK: Voice lock
+    private static func firstPhrase() -> String {
+        let saved = UserDefaults.standard.string(forKey: "phrase") ?? ""
+        let taught = UserDefaults.standard.array(forKey: "voiceprints") != nil
+        // The Mac often does not recognize the name in the old example phrase
+        return saved.isEmpty || (saved == "jarvis lock my mac" && !taught) ? "lock my mac" : saved
+    }
+
+    // Words that are not in the dictionary, such as names, are often not recognized
+    static func unusualWords(_ text: String) -> [String] {
+        PhraseListener.words(text).split(separator: " ").map(String.init).filter {
+            NSSpellChecker.shared.checkSpelling(of: $0, startingAt: 0, language: "en", wrap: false,
+                                                inSpellDocumentWithTag: 0, wordCount: nil).location != NSNotFound
+        }
+    }
+
     @discardableResult func savePhrase(_ text: String) -> Bool {
         let clean = PhraseListener.words(text)
         guard clean.split(separator: " ").count >= 2 else {
             status = "Use at least two words for the phrase"
             NSSound.beep()
             return false
+        }
+        if clean != phrase {  // these belong to the old phrase
+            UserDefaults.standard.removeObject(forKey: "heardAs")
+            UserDefaults.standard.removeObject(forKey: "phraseSeconds")
         }
         phrase = clean
         UserDefaults.standard.set(clean, forKey: "phrase")
@@ -690,13 +824,38 @@ final class Monitor: ObservableObject {
         askThen {
             $0.lesson = []
             $0.lessonSeconds = []
-            $0.lessonNote = "Listening…"
+            $0.lessonWords = []
+            $0.lessonRetries = 0
+            $0.recordingNow = .ready
+            $0.lessonNote = "Click Record when you are ready"
             $0.teaching = true
             $0.updateVoice()
         }
     }
 
+    func recordPhrase() {
+        guard lesson != nil, recordingNow == .ready else { return }
+        recordingNow = .listening
+        lessonNote = "Speak now"
+        recordingID += 1
+        let id = recordingID
+        listener.record()
+        // Never stay stuck, whatever happens to the microphone or the recognizer
+        Task {
+            try? await Task.sleep(for: .seconds(12))
+            guard id == recordingID, recordingNow != .ready else { return }
+            recordingNow = .ready
+            lessonNote = "Nothing came back. Click Record and try again"
+        }
+    }
+
     func closeTeaching() {
+        // The first time only: how to get the best out of voice lock
+        if teaching, lesson == nil, !voiceSamples.isEmpty, !UserDefaults.standard.bool(forKey: "toldReady") {
+            UserDefaults.standard.set(true, forKey: "toldReady")
+            HintPanel.post(.ready)
+        }
+        recordingNow = .ready
         teaching = false
         lesson = nil
         updateVoice()
@@ -713,28 +872,33 @@ final class Monitor: ObservableObject {
         }
     }
 
-    private func learn(_ print: [Double], _ seconds: Double) {
+    private func learn(_ print: [Double], _ seconds: Double, _ text: String) {
         guard var samples = lesson else { return }
         samples.append(print)
         lessonSeconds.append(seconds)
+        lessonWords.append(text)
         guard samples.count >= Self.lessons else {
             NSSound(named: "Pop")?.play()
             lesson = samples
-            lessonNote = "Got it. Pause, then say it again"
+            lessonNote = "Got it. Click Record and say it again"
             return
         }
-        // Keep the good recordings and ask again only for the one that stands out
+        // Ask again for a recording that stands out, but only twice, so this always finishes
         let scores = agreement(samples)
-        if let worst = scores.indices.min(by: { scores[$0] < scores[$1] }), scores[worst] < 0.3 {
+        if let worst = scores.indices.min(by: { scores[$0] < scores[$1] }), scores[worst] < 0.3,
+           lessonRetries < 2 {
+            lessonRetries += 1
             samples.remove(at: worst)
             lessonSeconds.remove(at: worst)
+            lessonWords.remove(at: worst)
             lesson = samples
-            lessonNote = "One of them sounded different. Say it once more, in your normal voice"
+            lessonNote = "One of them sounded different. Click Record and say it once more"
             return
         }
         lesson = nil
         voiceSamples = samples
         UserDefaults.standard.set(samples, forKey: "voiceprints")
+        UserDefaults.standard.set(Array(Set(lessonWords)).filter { $0 != phrase }, forKey: "heardAs")
         UserDefaults.standard.set(lessonSeconds.reduce(0, +) / Double(lessonSeconds.count), forKey: "phraseSeconds")
         NSSound(named: "Glass")?.play()
         lessonNote = "Your voice is saved"
@@ -832,7 +996,7 @@ final class Monitor: ObservableObject {
     private var faceLimit: Double { handsWanted == 0 ? 0.75 : 0.65 }
 
     func eraseEverything() {
-        for key in ["gesture2", "faces2", "voiceprints", "phraseSeconds", "gesture", "faces"] {
+        for key in ["gesture2", "faces2", "voiceprints", "phraseSeconds", "heardAs", "gesture", "faces"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
         SecItemDelete(Vault.query as CFDictionary)
@@ -891,6 +1055,7 @@ final class Monitor: ObservableObject {
         var rules = ListenRules()
         rules.phrase = phrase
         rules.teaching = teachingNow
+        rules.heardAs = UserDefaults.standard.stringArray(forKey: "heardAs") ?? []
         if !teachingNow {
             rules.voice = VoiceCheck.average(voiceSamples)
             rules.closeEnough = voiceLimit - 0.12  // near misses are still checked, to explain them
@@ -910,13 +1075,21 @@ final class Monitor: ObservableObject {
         case .problem(let text):
             status = text
             lessonNote = text
+            recordingNow = .ready
+        case .checking:
+            if lesson != nil {
+                recordingNow = .checking
+                lessonNote = "Checking…"
+            }
         case .note(let text):
+            recordingNow = .ready
             if lesson != nil { lessonNote = text }
         case .words(let text, let match, let print, let seconds):
             heard = text
             if lesson != nil {
-                if match { learn(print, seconds) } else if !text.isEmpty {
-                    lessonNote = "I heard \u{201C}\(text)\u{201D}. Please say exactly \u{201C}\(phrase)\u{201D}"
+                recordingNow = .ready
+                if match { learn(print, seconds, text) } else if !text.isEmpty {
+                    lessonNote = "I heard \u{201C}\(text)\u{201D}. Click Record and say \u{201C}\(phrase)\u{201D}"
                 }
             } else if match, voice, enabled {
                 checkVoice(print)
@@ -1479,7 +1652,7 @@ struct TeachVoiceView: View {
                     .multilineTextAlignment(.center)
             } else {
                 VStack(spacing: 8) {
-                    Text("Say this exact phrase \(Monitor.lessons) times, with a pause after each one:")
+                    Text("Click Record, then say this. Do it \(Monitor.lessons) times:")
                     Text("\u{201C}\(m.phrase)\u{201D}").font(.title3.bold())
                 }
                 .multilineTextAlignment(.center)
@@ -1496,14 +1669,21 @@ struct TeachVoiceView: View {
             if !finished {
                 Text(m.lessonNote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     .frame(minHeight: 36)
-                Text("Other words are ignored. To use a different phrase, cancel and change it first.")
+                Text("Sit where you normally do, in a quiet room, and use your normal voice. To change the phrase, cancel first.")
                     .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             if finished {
                 Button("Done") { m.closeTeaching() }
                     .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
             } else {
-                Button("Cancel") { m.closeTeaching() }.controlSize(.large).keyboardShortcut(.cancelAction)
+                HStack {
+                    Button("Cancel") { m.closeTeaching() }.keyboardShortcut(.cancelAction)
+                    Button(m.recordingNow == .listening ? "Listening…"
+                           : m.recordingNow == .checking ? "Checking…" : "Record") { m.recordPhrase() }
+                        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        .disabled(m.recordingNow != .ready)
+                }
+                .controlSize(.large)
             }
         }
         .padding(24)
@@ -1514,7 +1694,8 @@ struct TeachVoiceView: View {
 // MARK: Hints
 // A small pop-up that says what to click while macOS asks a question
 nonisolated enum Hint: Sendable {
-    case keychain, camera, microphone, speech, accessibility
+    case keychain, camera, microphone, speech, accessibility  // while macOS asks
+    case login, ready                                          // things worth knowing
 
     var title: String {
         switch self {
@@ -1523,6 +1704,16 @@ nonisolated enum Hint: Sendable {
         case .microphone: return "macOS is asking about the microphone"
         case .speech: return "macOS is asking about speech recognition"
         case .accessibility: return "Let ConvenLock unlock your Mac"
+        case .login: return "Launch at login is off"
+        case .ready: return "Voice lock is on"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .login: return "exclamationmark.triangle.fill"
+        case .ready: return "lightbulb.fill"
+        default: return "hand.point.up.left.fill"
         }
     }
 
@@ -1535,6 +1726,11 @@ nonisolated enum Hint: Sendable {
         case .accessibility: return ["Click **Open System Settings**.",
                                      "Turn on the switch next to **ConvenLock**.",
                                      "Already on? Select ConvenLock, click **\u{2212}**, then add it again with **+**."]
+        case .login: return ["In ConvenLock, turn on **Launch at login**. Without it, nothing works after a restart.",
+                             "After a restart, type your Mac password once. After that, your face and voice work by themselves."]
+        case .ready: return ["Pause for a second, say your phrase, then pause again.",
+                             "Talk normally, near your Mac. Music, TV or other people talking can hide your voice.",
+                             "It does not listen while the Mac is locked, asleep or in Low Power Mode."]
         }
     }
 }
@@ -1554,7 +1750,10 @@ final class HintPanel {
         timer = nil
         panel?.orderOut(nil)
         panel = nil
-        guard let hint else { return }
+        guard let hint else {
+            Monitor.shared.objectWillChange.send()  // a permission may have changed
+            return
+        }
 
         let view = NSHostingView(rootView: HintView(hint: hint))
         let p = NSPanel(contentRect: NSRect(origin: .zero, size: view.fittingSize),
@@ -1582,12 +1781,32 @@ final class HintPanel {
     }
 }
 
+// Says which words to use in the lock phrase, and warns about unusual ones
+struct PhraseAdvice: View {
+    let phrase: String
+
+    var body: some View {
+        let odd = Monitor.unusualWords(phrase)
+        VStack(alignment: .leading, spacing: 4) {
+            if !odd.isEmpty {
+                Label("Your Mac may not recognize \u{201C}\(odd.joined(separator: ", "))\u{201D}. Try a common word instead.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            }
+            Text("Use two or more everyday English words, like \u{201C}lock my mac\u{201D}. Avoid names and rare words like Jarvis or Omega. They are often heard wrong.")
+                .foregroundStyle(.secondary)
+        }
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 struct HintView: View {
     let hint: Hint
 
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
-            Image(systemName: "hand.point.up.left.fill").font(.title).foregroundStyle(Color.accentColor)
+            Image(systemName: hint.icon).font(.title).foregroundStyle(Color.accentColor)
             VStack(alignment: .leading, spacing: 8) {
                 Text(hint.title).font(.title3.bold())
                 ForEach(hint.steps.indices, id: \.self) { i in
@@ -1697,12 +1916,13 @@ struct GuideView: View {
         case 3:
             heading("mic", "Teach it your voice", "Say your phrase and the Mac locks. Other voices are ignored.")
             VStack(alignment: .leading, spacing: 14) {
-                number(1, "Type a phrase of two or more words that you would not say by accident.")
+                number(1, "Type a phrase you would not say by accident.")
                 number(2, "Click Teach My Voice and allow the microphone and speech recognition.")
-                number(3, "Say that exact phrase five times, with a short pause after each one.")
+                number(3, "Click Record and say your phrase. Do this five times.")
             }
-            TextField("Lock phrase", text: $phrase, prompt: Text("jarvis lock my mac"))
+            TextField("Lock phrase", text: $phrase, prompt: Text("lock my mac"))
                 .textFieldStyle(.roundedBorder).controlSize(.large).frame(width: 280)
+            PhraseAdvice(phrase: phrase)
             Button(m.voiceSamples.isEmpty ? "Teach My Voice…" : "Teach Again…") {
                 if m.savePhrase(phrase) { m.teachVoice() }
             }
@@ -1722,7 +1942,7 @@ struct GuideView: View {
             Toggle("Start ConvenLock every time I log in", isOn: Binding(
                 get: { m.atLogin }, set: { m.setLogin($0) }))
                 .toggleStyle(.switch)
-            note("After a restart, macOS always asks for your password first.")
+            note("Keep this on. After a restart, type your Mac password once. After that, your face and voice work by themselves.")
         }
     }
 
@@ -1844,7 +2064,7 @@ struct MainView: View {
     }
 
     @ViewBuilder private func missing(_ time: Date) -> some View {
-        let needs = m.needs
+        let needs = m.unfinished + m.needs
         if !needs.isEmpty {
             Section("Finish setting up") {
                 ForEach(needs) { need in
@@ -1852,7 +2072,7 @@ struct MainView: View {
                         Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(need.title)
-                            Text(need.detail).font(.caption).foregroundStyle(.secondary)
+                            Text(need.detail).font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button(need.button, action: need.action)
@@ -1873,18 +2093,35 @@ struct MainView: View {
             Toggle("Unlock when I'm recognized", isOn: Binding(
                 get: { m.auto && m.hasFace }, set: { $0 && !m.hasFace ? m.openRecorder() : m.setAuto($0) }))
             LabeledContent("Mac password") {
-                Button("Save…") { m.savePassword() }
+                Text(m.hasPassword ? "Saved" : "Not saved").foregroundStyle(.secondary)
+                Button(m.hasPassword ? "Change…" : "Save…") { m.savePassword() }
             }
+            tip("If you change your Mac password, save the new one here too.")
         }
+    }
+
+    private func savePhrase() {
+        if m.savePhrase(phrase) { phrase = m.phrase }
+    }
+
+    private func tip(_ text: String) -> some View {
+        Text(text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private var voiceLock: some View {
         Section("Voice lock") {
-            HStack {
-                TextField("Lock phrase", text: $phrase, prompt: Text("jarvis lock my mac"))
-                    .onSubmit { m.savePhrase(phrase) }
-                Button("Save") { m.savePhrase(phrase) }
+            LabeledContent("Lock phrase") {
+                // Left aligned in a visible box, so spaces show as you type them
+                TextField("Lock phrase", text: $phrase, prompt: Text("lock my mac"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .frame(width: 200)
+                    .onSubmit(savePhrase)
+                Button("Save", action: savePhrase)
+                    .disabled(PhraseListener.words(phrase) == m.phrase)
             }
+            PhraseAdvice(phrase: phrase)
             LabeledContent("Your voice") {
                 Text(m.voiceSamples.isEmpty ? "Not saved" : "Saved").foregroundStyle(.secondary)
                 Button(m.voiceSamples.isEmpty ? "Teach…" : "Teach Again…") { m.teachVoice() }
@@ -1905,6 +2142,7 @@ struct MainView: View {
                 get: { m.enabled }, set: { m.setEnabled($0) }))
             Toggle("Launch at login", isOn: Binding(
                 get: { m.atLogin }, set: { m.setLogin($0) }))
+            tip("Keep this on. After a restart, type your Mac password once. After that, your face and voice work by themselves.")
             LabeledContent("Lock this Mac") {
                 Button("Lock Now") { m.lockMac() }
             }
@@ -2084,8 +2322,18 @@ struct ConvenLockApp: App {
     @ObservedObject private var monitor = Monitor.shared
 
     var body: some Scene {
-        MenuBarExtra("ConvenLock", systemImage: monitor.enabled ? "lock" : "lock.slash") {
+        MenuBarExtra("ConvenLock", systemImage: !monitor.enabled ? "lock.slash"
+                     : monitor.needs.isEmpty ? "lock" : "lock.trianglebadge.exclamationmark") {
+            let missing = monitor.unfinished + monitor.needs
+            if !missing.isEmpty {
+                Section("Not finished yet") {
+                    ForEach(missing) { need in
+                        Button("\u{26A0} " + need.title + "\u{2026}") { AppDelegate.shared?.showWindow() }
+                    }
+                }
+            }
             if let last = monitor.activity.first { Text(last.short) }
+            Text("After a restart, unlock once with your password")
             Button("Open ConvenLock") { AppDelegate.shared?.showWindow() }
             Button("Lock Now") { monitor.lockMac() }
             Button(monitor.enabled ? "Disable" : "Enable") {
