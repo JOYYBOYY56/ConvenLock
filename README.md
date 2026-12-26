@@ -16,10 +16,10 @@ Made by **Manav Swarnkar**
 
 ## Features
 
-- **Voice lock:** say your own phrase and your Mac locks. It checks that the voice is yours.
+- **Voice lock:** say your own phrase and your Mac locks. If you let it listen all the time, it also checks that the voice is yours.
 - **Face unlock:** use your face only, or add a gesture with one or two hands.
 - **Private:** your face, voice and password stay on your Mac.
-- **Light on battery:** the microphone stays off until you press the shortcut. You can choose to listen all the time instead.
+- **Light on battery:** the microphone stays off until you press the shortcut. Listening all the time is optional and uses more battery.
 - **Recent activity:** see each unlock, and why one failed.
 
 ## Install
@@ -67,7 +67,7 @@ Type a phrase of two or more everyday English words, like "lock my mac". Avoid n
 
 | To | Do this |
 |---|---|
-| **Lock** | Press **Control + Option + L**, then say your phrase. Press it again to cancel |
+| **Lock** | Press **Control + Option + V**, then say your phrase. Press it again to cancel |
 | **Unlock** | Look at the camera and hold your gesture. With face only, press any key first |
 | **Turn off** | Click the lock icon in the menu bar, then **Disable** |
 
@@ -97,7 +97,7 @@ macOS always asks for your password first after a restart. Type it once, and aft
 <details>
 <summary><b>It doesn't hear my phrase. What can I do?</b></summary>
 
-Press **Control + Option + L** first, then say your phrase. Use everyday words, and turn down music or TV. If you chose to listen all the time, pause before and after the phrase. That setting does not listen in Low Power Mode. If it still fails, click **Teach Again** in the room where you use your Mac.
+Press **Control + Option + V** first, then say your phrase. Use everyday words, and turn down music or TV. If you chose to listen all the time, pause before and after the phrase. That setting does not listen in Low Power Mode. If it still fails, click **Teach Again** in the room where you use your Mac.
 </details>
 
 <details>
