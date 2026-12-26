@@ -41,7 +41,10 @@ A guide opens the first time and takes about two minutes. macOS asks a few quest
 
 <img src="docs/images/face.png" width="420" alt="The face step, with the button to set up your face and the camera question to allow">
 
-Click **Set Up Face** (it says **Change Face** once a face is saved) and allow the camera. Choose face only, one hand or two hands, then hold still. It counts down from 3 and takes the picture. Click **Save** if it looks right.
+Click **Set Up Face** (it says **Change Face** once a face is saved) and allow the camera. Choose face only, one hand or two hands, then hold still. It counts down from 3 and takes the picture. ConvenLock then tells you if your gesture is easy to repeat. Click **Save** if it looks right.
+
+> [!TIP]
+> Good gestures use fingers that are fully straight or fully folded. Stretch your thumb out or tuck it in, and turn your palm to the camera so every finger can be seen.
 
 ### 2. Let it unlock your Mac
 
@@ -59,8 +62,6 @@ Turn on the switch next to **ConvenLock**.
 
 ### 3. Teach it your voice
 
-<img src="docs/images/voice.png" width="420" alt="The voice step, with a box for the phrase, the Teach My Voice button and the two questions to allow">
-
 Type a phrase of two or more everyday English words, like "lock my mac". Avoid names and rare words like Jarvis or Omega, because they are often heard wrong. Click **Teach My Voice**. Allow the microphone and speech recognition, then click **Record** and say your phrase. Do this five times.
 
 ## Use it
@@ -75,6 +76,12 @@ Type a phrase of two or more everyday English words, like "lock my mac". Avoid n
 > ConvenLock is for convenience, not strong security. A photo, video or recording may fool it, and face only is the weakest option. Keep your password and Touch ID as a backup.
 
 ## Questions
+
+<details>
+<summary><b>Does it still work when I close the window?</b></summary>
+
+Yes. Closing the window only hides it, and the dot under its Dock icon shows that ConvenLock is still running. To stop it, click the lock icon in the menu bar and choose **Quit**.
+</details>
 
 <details>
 <summary><b>Why does it need my Mac password?</b></summary>

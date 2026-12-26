@@ -1129,7 +1129,7 @@ final class Monitor: ObservableObject {
         if look.hands < look.needed { return "Face matched, but your gesture needs two hands" }
         guard let gesture = look.gesture else { return "Face matched, but the hand was too far from it" }
         if gesture >= 0.25 {
-            return String(format: "Face matched (%@), gesture did not (difference %.2f, limit 0.25)", percent(face), gesture)
+            return String(format: "Face matched (%@), gesture did not (difference %.2f, limit 0.25). Hold your fingers and thumb exactly as you saved them", percent(face), gesture)
         }
         return leftover("Face and gesture matched")
     }
@@ -1320,7 +1320,7 @@ final class Monitor: ObservableObject {
 
     private func showRecorder() {
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 600),
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 680),
                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
             w.isReleasedWhenClosed = false
             w.title = "Set up face unlock"
@@ -1653,6 +1653,69 @@ final class Monitor: ObservableObject {
     }
 }
 
+// Judges how easy a gesture is to repeat, and says how to make it better
+struct GestureAdvice {
+    private(set) var tips: [String] = []
+
+    init(_ hands: [Hand]) {
+        for hand in hands { judge(hand) }
+    }
+
+    private mutating func add(_ tip: String) {
+        if !tips.contains(tip) { tips.append(tip) }
+    }
+
+    private mutating func judge(_ hand: Hand) {
+        func joint(_ i: Int) -> CGPoint? {
+            guard hand.pose.count > i * 2 + 1, hand.pose[i * 2].isFinite, hand.pose[i * 2 + 1].isFinite
+            else { return nil }
+            return CGPoint(x: hand.pose[i * 2], y: hand.pose[i * 2 + 1])
+        }
+        func gap(_ a: CGPoint, _ b: CGPoint) -> Double { Double(hypot(a.x - b.x, a.y - b.y)) }
+
+        if hand.box.height < 0.18 { add("Move your hand closer to the camera.") }
+        if (0..<21).contains(where: { joint($0) == nil }) {
+            add("Part of your hand is hidden. Turn your palm to the camera, so every finger can be seen.")
+        }
+
+        // Straight or folded is easy to repeat; halfway is not
+        var bent: [String] = []
+        for (name, base) in [("index", 5), ("middle", 9), ("ring", 13), ("little", 17)] {
+            guard let a = joint(base), let b = joint(base + 1), let c = joint(base + 2), let d = joint(base + 3)
+            else { continue }
+            let length = gap(a, b) + gap(b, c) + gap(c, d)
+            if length > 0, (0.62...0.9).contains(gap(a, d) / length) { bent.append(name) }
+        }
+        if !bent.isEmpty {
+            add("Your \(bent.joined(separator: " and ")) finger\(bent.count > 1 ? "s are" : " is") half bent. Make \(bent.count > 1 ? "them" : "it") fully straight or fully folded.")
+        }
+
+        // The thumb moves most, so it should be clearly out or clearly tucked in
+        if let tip = joint(4), let index = joint(5), let middle = joint(9), let wrist = joint(0) {
+            let palm = gap(wrist, middle)
+            if palm > 0, (0.35...0.7).contains(gap(tip, index) / palm) {
+                add("Your thumb can easily move. Stretch it out to the side, or press it flat against your hand.")
+            }
+        }
+    }
+}
+
+struct GestureAdviceView: View {
+    let advice: GestureAdvice
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            switch advice.tips.count {
+            case 0: Label("Good gesture. It is easy to repeat.", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            case 1: Label("This works, but it can be better.", systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange)
+            default: Label("This gesture is hard to repeat. Try again with these tips.", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            ForEach(advice.tips.prefix(3), id: \.self) { Text($0).font(.callout).foregroundStyle(.secondary) }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 struct Recorder: View {
     @ObservedObject var m: Monitor
 
@@ -1670,10 +1733,15 @@ struct Recorder: View {
             preview
             Text(instruction).multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, minHeight: 36)
+            if m.phase == .pick, m.recordHands > 0, let shot = m.shot {
+                GestureAdviceView(advice: GestureAdvice(m.hands.compactMap {
+                    shot.hands.indices.contains($0) ? shot.hands[$0] : nil
+                }))
+            }
             controls
         }
         .padding(20)
-        .frame(width: 720, height: 600)
+        .frame(width: 720, height: 680)
     }
 
     private var preview: some View {
@@ -1908,6 +1976,8 @@ final class HintPanel {
     nonisolated static func post(_ hint: Hint?) {
         DispatchQueue.main.async { MainActor.assumeIsolated { shared.show(hint) } }
     }
+
+    static func close() { shared.show(nil) }
 
     private func show(_ hint: Hint?) {
         timer?.invalidate()
@@ -2489,7 +2559,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         AppDelegate.shared = self
         guard !openedFromInstaller() else { return }
         ejectInstaller()
-        NSApp.setActivationPolicy(.accessory)
+        NSApp.setActivationPolicy(.regular)  // the Dock shows a dot for as long as the app runs
         // Stay quiet when macOS starts the app at login
         let event = NSAppleEventManager.shared().currentAppleEvent
         let atLogin = event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
@@ -2539,14 +2609,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             w.center()
             window = w
         }
-        NSApp.setActivationPolicy(.regular)  // Dock icon while the window is open
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
 
-    func windowWillClose(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
-    }
+    // Pop-ups belong to the window, so they go away with it
+    func windowWillClose(_ notification: Notification) { HintPanel.close() }
+    func windowDidMiniaturize(_ notification: Notification) { HintPanel.close() }
 }
 
 @main
