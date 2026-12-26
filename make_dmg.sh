@@ -1,0 +1,65 @@
+#!/bin/bash
+# Builds ConvenLock and packs it into ConvenLock.dmg in your Downloads folder.
+# Run:  bash ~/ConvenLock/make_dmg.sh
+set -euo pipefail
+cd "$(dirname "$0")"
+
+work="$(mktemp -d)"
+device=""
+cleanup() {
+  if [ -n "$device" ]; then hdiutil detach "$device" -force -quiet || true; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+if [ -e /Volumes/ConvenLock ]; then
+  echo "Eject the open ConvenLock disk first, then run this again."
+  exit 1
+fi
+
+echo "Building ConvenLock..."
+xcodebuild -project ConvenLock.xcodeproj -scheme ConvenLock -configuration Release \
+  -destination "generic/platform=macOS" -derivedDataPath "$work/build" -quiet build
+
+mkdir -p "$work/disk/.background"
+ditto "$work/build/Build/Products/Release/ConvenLock.app" "$work/disk/ConvenLock.app"
+cp docs/dmg-background.png "$work/disk/.background/background.png"
+ln -s /Applications "$work/disk/Applications"
+
+echo "Making the disk image..."
+size=$(( $(du -sm "$work/disk" | cut -f1) + 30 ))
+hdiutil create -volname "ConvenLock" -srcfolder "$work/disk" -fs HFS+ -format UDRW \
+  -size "${size}m" "$work/rw.dmg" >/dev/null
+device="$(hdiutil attach "$work/rw.dmg" -readwrite -noverify -noautoopen | awk '/^\/dev\// {print $1; exit}')"
+
+# Lay out the window. macOS asks once to let Terminal control Finder: click Allow.
+osascript <<'APPLESCRIPT'
+tell application "Finder"
+  tell disk "ConvenLock"
+    open
+    set w to container window
+    set current view of w to icon view
+    set toolbar visible of w to false
+    set statusbar visible of w to false
+    set bounds of w to {200, 80, 1120, 808}
+    set o to icon view options of w
+    set arrangement of o to not arranged
+    set icon size of o to 128
+    set text size of o to 16
+    set background picture of o to file ".background:background.png"
+    set position of item "ConvenLock.app" to {260, 140}
+    set position of item "Applications" to {660, 140}
+    update without registering applications
+    delay 2
+    close
+  end tell
+end tell
+APPLESCRIPT
+
+sync
+hdiutil detach "$device" -quiet || { sleep 3; hdiutil detach "$device" -force -quiet; }
+device=""
+hdiutil convert "$work/rw.dmg" -format UDZO -ov -o "$HOME/Downloads/ConvenLock.dmg" >/dev/null
+
+echo "Done: $HOME/Downloads/ConvenLock.dmg"
+open -R "$HOME/Downloads/ConvenLock.dmg"

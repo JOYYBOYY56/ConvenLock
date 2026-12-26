@@ -1,0 +1,1937 @@
+import SwiftUI
+import Combine
+import Security
+import AVFoundation
+import Vision
+import CoreML
+import CoreImage
+import ServiceManagement
+import Speech
+import CoreAudio
+import CoreMedia
+import IOKit.pwr_mgt
+import IOKit.ps
+
+// The Neural Engine uses far less energy than the graphics chip
+nonisolated func efficientModels() -> MLModelConfiguration {
+    let settings = MLModelConfiguration()
+    settings.computeUnits = .cpuAndNeuralEngine
+    return settings
+}
+
+nonisolated struct Face: Sendable { let box: CGRect; let print: [Double] }
+nonisolated struct Hand: Sendable { let wrist: CGPoint; let box: CGRect; let pose: [Double] }
+nonisolated struct Seen: Sendable { let faces: [Face]; let hands: [Hand]; let image: CGImage?; let aspect: Double }
+
+nonisolated final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "convenlock.camera")
+    private let context = CIContext()
+    private let model: MLModel? = Bundle.main.url(forResource: "FaceNet", withExtension: "mlmodelc")
+        .flatMap { try? MLModel(contentsOf: $0, configuration: efficientModels()) }
+    private var frame = 0
+    private var wantImage = false
+    private var needHands = true
+    private var handler: (@Sendable (Seen) -> Void)?
+
+    func start(wantImage: Bool, needHands: Bool, _ handler: @escaping @Sendable (Seen) -> Void) {
+        queue.async {
+            self.wantImage = wantImage
+            self.needHands = needHands
+            self.handler = handler
+            if self.session.inputs.isEmpty {
+                guard let device = AVCaptureDevice.default(for: .video),
+                      let input = try? AVCaptureDeviceInput(device: device) else { return }
+                let output = AVCaptureVideoDataOutput()
+                output.alwaysDiscardsLateVideoFrames = true
+                output.setSampleBufferDelegate(self, queue: self.queue)
+                if self.session.canSetSessionPreset(.hd1280x720) { self.session.sessionPreset = .hd1280x720 }
+                self.session.addInput(input)
+                self.session.addOutput(output)
+            }
+            if !self.session.isRunning { self.session.startRunning() }
+        }
+    }
+
+    func stop() {
+        queue.async {
+            self.handler = nil
+            self.session.stopRunning()
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        frame += 1
+        guard frame % 3 == 0, let handler, let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
+        let image = CIImage(cvPixelBuffer: pixels)
+        let size = image.extent.size
+        let vision = VNImageRequestHandler(cvPixelBuffer: pixels)
+        var hands: [Hand] = []
+        if needHands {
+            let handRequest = VNDetectHumanHandPoseRequest()
+            handRequest.maximumHandCount = 4
+            try? vision.perform([handRequest])
+            hands = (handRequest.results ?? []).compactMap { hand($0, size.width / size.height) }
+        }
+        var faces: [Face] = []
+        if wantImage || !needHands || !hands.isEmpty {  // face work only when needed
+            let request = VNDetectFaceRectanglesRequest()
+            try? vision.perform([request])
+            let boxes = (request.results ?? []).map(\.boundingBox).sorted { $0.width > $1.width }
+            faces = boxes.prefix(3).compactMap { box in
+                faceprint(image, box).map { Face(box: box, print: $0) }
+            }
+        }
+        let picture = wantImage ? context.createCGImage(image, from: image.extent) : nil
+        handler(Seen(faces: faces, hands: hands, image: picture, aspect: size.width / size.height))
+    }
+
+    private func faceprint(_ image: CIImage, _ box: CGRect) -> [Double]? {
+        guard let model,
+              let constraint = model.modelDescription.inputDescriptionsByName["face"]?.imageConstraint
+        else { return nil }
+        let rect = VNImageRectForNormalizedRect(box, Int(image.extent.width), Int(image.extent.height))
+        let side = max(rect.width, rect.height) * 1.1
+        let square = CGRect(x: rect.midX - side / 2, y: rect.midY - side / 2,
+                            width: side, height: side).intersection(image.extent)
+        guard let crop = context.createCGImage(image, from: square),
+              let value = try? MLFeatureValue(cgImage: crop, constraint: constraint, options: [
+                  .cropAndScale: VNImageCropAndScaleOption.scaleFill.rawValue]),
+              let input = try? MLDictionaryFeatureProvider(dictionary: ["face": value]),
+              let result = try? model.prediction(from: input)
+                  .featureValue(for: "embedding")?.multiArrayValue
+        else { return nil }
+        return (0..<result.count).map { result[$0].doubleValue }
+    }
+
+    private func hand(_ observation: VNHumanHandPoseObservation, _ aspect: Double) -> Hand? {
+        let names: [VNHumanHandPoseObservation.JointName] = [
+            .wrist, .thumbCMC, .thumbMP, .thumbIP, .thumbTip,
+            .indexMCP, .indexPIP, .indexDIP, .indexTip,
+            .middleMCP, .middlePIP, .middleDIP, .middleTip,
+            .ringMCP, .ringPIP, .ringDIP, .ringTip,
+            .littleMCP, .littlePIP, .littleDIP, .littleTip]
+        let points: [CGPoint?] = names.map { name in
+            guard let point = try? observation.recognizedPoint(name), point.confidence > 0.2 else { return nil }
+            return point.location
+        }
+        let visible = points.compactMap { $0 }
+        guard let wrist = points[0], visible.count >= 16 else { return nil }
+        // Hidden joints are stored as "not a number" and skipped when comparing
+        var moved: [Double] = []
+        for point in points {
+            if let point {
+                moved.append(Double(point.x - wrist.x) * aspect)
+                moved.append(Double(point.y - wrist.y))
+            } else {
+                moved.append(.nan)
+                moved.append(.nan)
+            }
+        }
+        let xs = visible.map(\.x), ys = visible.map(\.y)
+        let box = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+        return Hand(wrist: wrist, box: box, pose: moved)
+    }
+}
+
+// Turns a short recording into numbers describing whose voice it is
+nonisolated final class VoiceCheck: @unchecked Sendable {
+    static let length = 48_000  // 3 seconds at 16 kHz
+    private lazy var model: MLModel? = Bundle.main.url(forResource: "VoiceNet", withExtension: "mlmodelc")
+        .flatMap { try? MLModel(contentsOf: $0, configuration: efficientModels()) }
+
+    func voiceprint(_ sound: [Float]) -> [Double]? {
+        let clip = Array(sound.suffix(Self.length))
+        guard clip.count > 9_600, let model,
+              let audio = try? MLMultiArray(shape: [1, NSNumber(value: Self.length)], dataType: .float32)
+        else { return nil }
+        let target = audio.dataPointer.assumingMemoryBound(to: Float.self)
+        for i in 0..<Self.length { target[i] = clip[i % clip.count] }  // repeat short clips
+        guard let input = try? MLDictionaryFeatureProvider(dictionary: ["audio": MLFeatureValue(multiArray: audio)]),
+              let result = try? model.prediction(from: input).featureValue(for: "voiceprint")?.multiArrayValue
+        else { return nil }
+        return (0..<result.count).map { result[$0].doubleValue }
+    }
+
+    // 1.0 means identical, around 0 means a different person
+    static func similarity(_ a: [Double], _ b: [Double]) -> Double {
+        var both = 0.0, first = 0.0, second = 0.0
+        for i in 0..<min(a.count, b.count) {
+            both += a[i] * b[i]
+            first += a[i] * a[i]
+            second += b[i] * b[i]
+        }
+        return first > 0 && second > 0 ? both / (first * second).squareRoot() : 0
+    }
+
+    static func average(_ prints: [[Double]]) -> [Double] {
+        guard var total = prints.first else { return [] }
+        for one in prints.dropFirst() {
+            for i in 0..<min(total.count, one.count) { total[i] += one[i] }
+        }
+        return total
+    }
+}
+
+// Listens for the lock phrase in three steps, so the costly work is rare:
+// 1. measure loudness (almost free), 2. check that a short sound is your voice,
+// 3. only then turn it into words. Nothing leaves this Mac.
+nonisolated struct ListenRules: Sendable {
+    var phrase = ""
+    var voice: [Double] = []       // empty while teaching
+    var closeEnough = 0.0          // how similar a voice must be before words are checked
+    var seconds: ClosedRange<Double> = 0.5...4.5
+    var teaching = false
+}
+
+nonisolated enum Heard: Sendable {
+    case level(Float)
+    case words(String, match: Bool, print: [Double], seconds: Double)
+    case problem(String)
+}
+
+nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "convenlock.voice", qos: .utility)
+    private let voiceCheck = VoiceCheck()
+    private var recognizer: SFSpeechRecognizer?
+    private var task: SFSpeechRecognitionTask?
+    private var busySince: Date?
+    private var rules = ListenRules()
+    private var onHeard: (@Sendable (Heard) -> Void)?
+    private var running = false
+
+    private var clip: [Float] = []
+    private var speaking = false
+    private var tooLong = false
+    private var began = Date.distantPast
+    private var lastLoud = Date.distantPast
+    private var lastLevel = Date.distantPast
+    private var lastBuffer = Date.distantPast
+    private var noise: Float = -50
+
+    static func words(_ text: String) -> String {
+        text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    static var allowed: Bool {
+        AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+            && SFSpeechRecognizer.authorizationStatus() == .authorized
+    }
+
+    func askPermission(_ done: @escaping @Sendable (Bool) -> Void) {
+        AVCaptureDevice.requestAccess(for: .audio) { microphone in
+            guard microphone else { return done(false) }
+            SFSpeechRecognizer.requestAuthorization { speech in done(speech == .authorized) }
+        }
+    }
+
+    func start(_ rules: ListenRules, _ onHeard: @escaping @Sendable (Heard) -> Void) {
+        queue.async {
+            self.rules = rules
+            self.onHeard = onHeard
+            guard !self.running else { return }
+            if self.recognizer == nil {
+                // Prefer your own English accent, then US English
+                let locales = [Locale.current, Locale(identifier: "en-IN"), Locale(identifier: "en-US")]
+                self.recognizer = locales.filter { $0.identifier.hasPrefix("en") }
+                    .compactMap { SFSpeechRecognizer(locale: $0) }
+                    .first { $0.supportsOnDeviceRecognition }
+                let callbacks = OperationQueue()
+                callbacks.underlyingQueue = self.queue
+                self.recognizer?.queue = callbacks
+            }
+            guard self.recognizer != nil else {
+                return onHeard(.problem("Turn on Dictation in System Settings, Keyboard, then try again"))
+            }
+            if self.session.inputs.isEmpty {
+                // Built-in microphone first, so AirPods keep their full sound quality
+                let found = AVCaptureDevice.DiscoverySession(
+                    deviceTypes: [.microphone], mediaType: .audio, position: .unspecified).devices
+                let builtIn = found.first { UInt32(bitPattern: $0.transportType) == kAudioDeviceTransportTypeBuiltIn }
+                guard let device = builtIn ?? AVCaptureDevice.default(for: .audio),
+                      let input = try? AVCaptureDeviceInput(device: device),
+                      self.session.canAddInput(input) else { return onHeard(.problem("No microphone found")) }
+                let output = AVCaptureAudioDataOutput()
+                output.audioSettings = [
+                    AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000,
+                    AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsNonInterleaved: false]
+                output.setSampleBufferDelegate(self, queue: self.queue)
+                self.session.addInput(input)
+                self.session.addOutput(output)
+            }
+            self.running = true
+            self.clip = []
+            self.speaking = false
+            self.tooLong = false
+            self.session.startRunning()
+        }
+    }
+
+    func stop() {
+        queue.async {
+            self.running = false
+            self.task?.cancel()
+            self.task = nil
+            self.busySince = nil
+            self.clip = []
+            self.speaking = false
+            if self.session.isRunning { self.session.stopRunning() }
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sound: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard running else { return }
+        let now = Date()
+        let gap = Float(min(now.timeIntervalSince(lastBuffer), 0.2))
+        lastBuffer = now
+        // Follow the room's background noise, faster when it never goes quiet
+        let level = max(connection.audioChannels.first?.averagePowerLevel ?? -70, -70)
+        noise = level < noise ? level : noise + gap * (tooLong ? 4 : 0.5)
+        let loud = level > max(-55, noise + 8)
+        if loud { lastLoud = now }
+        if rules.teaching, now.timeIntervalSince(lastLevel) > 0.1 {
+            lastLevel = now
+            onHeard?(.level(min(max((level + 55) / 45, 0), 1)))
+        }
+
+        if speaking {
+            if !tooLong { clip += Self.samples(sound) }
+            if clip.count > 16_000 * 6 {  // long talk, music or a video is never the phrase
+                tooLong = true
+                clip = []
+            }
+            if now.timeIntervalSince(lastLoud) > 0.6 { finish() }
+        } else {
+            clip += Self.samples(sound)
+            if loud {
+                speaking = true
+                began = now
+            } else if clip.count > 12_800 {
+                clip.removeFirst(clip.count - 6_400)  // keep the moment before the first word
+            }
+        }
+    }
+
+    private func finish() {
+        let sound = clip
+        let seconds = lastLoud.timeIntervalSince(began)
+        let skip = tooLong
+        clip = []
+        speaking = false
+        tooLong = false
+        if let busySince, Date().timeIntervalSince(busySince) > 5 {
+            task?.cancel()
+            self.busySince = nil
+        }
+        guard !skip, busySince == nil, rules.seconds.contains(seconds),
+              let print = voiceCheck.voiceprint(sound) else { return }
+        if !rules.teaching {
+            guard VoiceCheck.similarity(print, rules.voice) >= rules.closeEnough else { return }
+        }
+        recognize(sound, print, seconds)
+    }
+
+    private func recognize(_ sound: [Float], _ print: [Double], _ seconds: Double) {
+        let padding = 4_800  // a little silence on both sides helps recognition
+        let total = sound.count + padding * 2
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(total)),
+              let target = buffer.floatChannelData?[0] else { return }
+        buffer.frameLength = AVAudioFrameCount(total)
+        for i in 0..<total { target[i] = 0 }
+        for i in sound.indices { target[padding + i] = sound[i] }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = false
+        request.contextualStrings = [rules.phrase]
+        request.append(buffer)
+        request.endAudio()
+        busySince = Date()
+        task = recognizer?.recognitionTask(with: request) { [weak self] result, error in
+            guard let self, self.running else { return }
+            if let result, result.isFinal {
+                self.busySince = nil
+                let text = Self.words(result.bestTranscription.formattedString)
+                let match = !self.rules.phrase.isEmpty && " \(text) ".contains(" \(self.rules.phrase) ")
+                self.onHeard?(.words(text, match: match, print: print, seconds: seconds))
+            } else if let error {
+                self.busySince = nil
+                let message = error.localizedDescription
+                if message.localizedCaseInsensitiveContains("dictation") { self.onHeard?(.problem(message)) }
+            }
+        }
+    }
+
+    private static func samples(_ sound: CMSampleBuffer) -> [Float] {
+        guard let block = CMSampleBufferGetDataBuffer(sound) else { return [] }
+        let size = CMBlockBufferGetDataLength(block)
+        var raw = [Int16](repeating: 0, count: size / 2)
+        guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: raw.count * 2,
+                                         destination: &raw) == kCMBlockBufferNoErr else { return [] }
+        return raw.map { Float($0) / 32_768 }
+    }
+}
+
+nonisolated enum Vault {
+    static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.manavswarnkar.ConvenLock.v2"]
+    }
+    static func save(_ password: String) -> Bool {
+        SecItemDelete(query as CFDictionary)
+        var item = query
+        item[kSecValueData as String] = Data(password.utf8)
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+    static func load() -> String? {
+        var search = query
+        search[kSecReturnData as String] = true
+        var result: AnyObject?
+        guard SecItemCopyMatching(search as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+var screenIsLocked: Bool {
+    let info = CGSessionCopyCurrentDictionary() as? [String: Any]
+    return info?["CGSSessionScreenIsLocked"] as? Bool ?? false
+}
+
+enum Phase { case live, pick, saved }
+
+struct Activity: Codable, Identifiable {
+    var id = UUID()
+    var date = Date()
+    let good: Bool
+    let title: String
+    let detail: String
+    var time: String { date.formatted(date: .abbreviated, time: .shortened) }
+    // One short line for the menu bar
+    var short: String {
+        let what = title.hasPrefix("Unlocked with password") ? "Unlocked with password"
+            : title.hasPrefix("Unlocked") ? "Unlocked with face"
+            : title.hasPrefix("Locked") ? "Locked by voice"
+            : title.hasPrefix("Phrase") ? "Not your voice" : title
+        return what + ", " + date.formatted(date: .omitted, time: .shortened)
+    }
+}
+
+final class Monitor: ObservableObject {
+    static let shared = Monitor()
+    @Published var enabled = !UserDefaults.standard.bool(forKey: "disabled")
+    @Published var atLogin = SMAppService.mainApp.status == .enabled
+    @Published var status = "Ready"
+    @Published var voice = UserDefaults.standard.bool(forKey: "voice")
+    @Published var phrase = UserDefaults.standard.string(forKey: "phrase") ?? ""
+    @Published var heard = ""
+    @Published var activity: [Activity] = Monitor.loadActivity()
+    @Published var voiceSamples: [[Double]] = UserDefaults.standard.array(forKey: "voiceprints") as? [[Double]] ?? []
+    @Published var lesson: [[Double]]?  // samples collected while teaching a voice
+    @Published var lessonNote = ""
+    @Published var level: Float = 0
+    @Published var teaching = false  // the voice window is showing
+    @Published var pauseOnBattery = UserDefaults.standard.bool(forKey: "pauseOnBattery")
+    @Published var screenAsleep = false
+    @Published var handsWanted = Monitor.loadHands()
+    @Published var live: Seen?
+    @Published var shots = 0
+    @Published var note = ""
+    static let shotsNeeded = 12
+    private var lessonSeconds: [Double] = []
+    private var captureStarted = Date.distantPast
+    private var captureID = 0
+    private var readySince: Date?
+    private var lastReady = Date.distantPast
+    private var autoAfter = Date.distantPast
+    private var powerTimer: Timer?
+    static let lessons = 5
+
+    // What the camera saw during this lock, to explain a failed unlock
+    private struct Look {
+        var frames = 0, hands = 0, needed = 1
+        var face: Double?
+        var gesture: Double?
+    }
+    private var seenSoFar = Look()
+    private var typedAt: Date?
+    private var attempts = 0
+    private var lockedAt = Date.distantPast
+    private let listener = PhraseListener()
+    private var isLocked = screenIsLocked
+    @Published var auto = UserDefaults.standard.bool(forKey: "auto")
+    @Published var phase = Phase.live
+    @Published var countdown = 0
+    @Published var picture: CGImage?
+    @Published var shot: Seen?
+    @Published var face = 0
+    @Published var hands: Set<Int> = []
+
+    private let camera = Camera()
+    @Published private var password: String?  // read once, kept in memory
+    @Published private var passwordRead = false
+    private var burst: [Seen] = []
+    private var collecting = false
+    private var run = 0
+    private var cameraOn = false
+    private var streak = 0
+    private var timer: Timer?
+    private var window: NSWindow?
+
+    init() {
+        // In the background, because macOS may stop here to ask about the keychain
+        Task.detached {
+            let saved = Vault.load()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.password == nil { self.password = saved }
+                self.passwordRead = true
+            }
+        }
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isLocked = true
+                self?.lockedAt = Date()
+                self?.updateVoice()
+                self?.locked()
+            }
+        }
+        center.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isLocked = false
+                self?.logUnlock()
+                self?.unlocked()
+                self?.updateVoice()
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.screenAsleep = false
+                self?.updateVoice()
+                self?.look()
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.screenAsleep = true
+                self?.updateVoice()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateVoice() }
+        }
+        updateVoice()
+    }
+
+    // MARK: Permissions
+    struct Need: Identifiable {
+        let id: String
+        let title: String
+        let detail: String
+        let button: String
+        let action: () -> Void
+    }
+
+    @Published var guiding = !UserDefaults.standard.bool(forKey: "guided")
+    var hasPassword: Bool { password != nil }
+    var canType: Bool { AXIsProcessTrusted() }
+
+    func allowTyping() {
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+
+    func finishGuide() {
+        guiding = false
+        UserDefaults.standard.set(true, forKey: "guided")
+    }
+
+    var hasFace: Bool { UserDefaults.standard.array(forKey: "faces2") != nil }
+
+    // Only what is still missing for the features that are switched on
+    var needs: [Need] {
+        var list: [Need] = []
+        if auto && hasFace {
+            if password == nil && passwordRead {
+                list.append(Need(id: "password", title: "Save your Mac password",
+                                 detail: "ConvenLock types it for you when it recognizes you.",
+                                 button: "Save…") { self.savePassword() })
+            }
+            if !AXIsProcessTrusted() {
+                list.append(Need(id: "typing", title: "Allow ConvenLock to unlock your Mac",
+                                 detail: "Turn on ConvenLock in the list that opens. You do this once.",
+                                 button: "Allow…") { self.allowTyping() })
+            }
+            if AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
+                list.append(Need(id: "camera", title: "Allow the camera",
+                                 detail: "It is used to see your face.", button: "Allow…") { self.askForCamera {} })
+            }
+        }
+        if voice && !voiceSamples.isEmpty && !PhraseListener.allowed {
+            list.append(Need(id: "voice", title: "Allow the microphone and speech recognition",
+                             detail: "They are used to hear your lock phrase.", button: "Allow…") {
+                self.askThen { $0.updateVoice() }
+            })
+        }
+        return list
+    }
+
+    private func askForCamera(_ next: @escaping @MainActor @Sendable () -> Void) {
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
+            Task { @MainActor [weak self] in
+                if allowed { next() } else { self?.openPrivacy("Privacy_Camera") }
+            }
+        }
+    }
+
+    private func openPrivacy(_ page: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(page)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: Voice lock
+    @discardableResult func savePhrase(_ text: String) -> Bool {
+        let clean = PhraseListener.words(text)
+        guard clean.split(separator: " ").count >= 2 else {
+            status = "Use at least two words for the phrase"
+            NSSound.beep()
+            return false
+        }
+        phrase = clean
+        UserDefaults.standard.set(clean, forKey: "phrase")
+        status = "Lock phrase saved"
+        updateVoice()
+        return true
+    }
+
+    func setVoice(_ on: Bool) {
+        guard on else { return keepVoice(false) }
+        guard !phrase.isEmpty else {
+            status = "Save a lock phrase first"
+            return
+        }
+        guard !voiceSamples.isEmpty else { return teachVoice() }
+        askThen { $0.keepVoice(true); $0.status = "Listening for your phrase" }
+    }
+
+    // Say the phrase five times, so only this voice can lock the Mac
+    func teachVoice() {
+        guard !phrase.isEmpty else {
+            status = "Save a lock phrase first"
+            return
+        }
+        askThen {
+            $0.lesson = []
+            $0.lessonSeconds = []
+            $0.lessonNote = "Listening…"
+            $0.teaching = true
+            $0.updateVoice()
+        }
+    }
+
+    func closeTeaching() {
+        teaching = false
+        lesson = nil
+        updateVoice()
+    }
+
+    private func askThen(_ next: @escaping @MainActor @Sendable (Monitor) -> Void) {
+        listener.askPermission { [weak self] allowed in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if allowed { return next(self) }
+                let microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+                self.openPrivacy(microphone ? "Privacy_SpeechRecognition" : "Privacy_Microphone")
+            }
+        }
+    }
+
+    private func learn(_ print: [Double], _ seconds: Double) {
+        guard var samples = lesson else { return }
+        samples.append(print)
+        lessonSeconds.append(seconds)
+        guard samples.count >= Self.lessons else {
+            NSSound(named: "Pop")?.play()
+            lesson = samples
+            lessonNote = "Got it. Pause, then say it again"
+            return
+        }
+        guard lowestAgreement(samples) >= 0.45 else {
+            lesson = []
+            lessonSeconds = []
+            lessonNote = "Those sounded too different. Let's start again, somewhere quieter"
+            return
+        }
+        lesson = nil
+        voiceSamples = samples
+        UserDefaults.standard.set(samples, forKey: "voiceprints")
+        UserDefaults.standard.set(lessonSeconds.reduce(0, +) / Double(lessonSeconds.count), forKey: "phraseSeconds")
+        NSSound(named: "Glass")?.play()
+        lessonNote = "Your voice is saved"
+        status = "Your voice is saved"
+        keepVoice(true)
+    }
+
+    private var voiceLimit: Double { min(max(lowestAgreement(voiceSamples) - 0.15, 0.45), 0.6) }
+
+    // How well each sample agrees with the others
+    private func lowestAgreement(_ samples: [[Double]]) -> Double {
+        var lowest = 1.0
+        for i in samples.indices {
+            var others = samples
+            let one = others.remove(at: i)
+            lowest = min(lowest, VoiceCheck.similarity(one, VoiceCheck.average(others)))
+        }
+        return lowest
+    }
+
+    private func checkVoice(_ print: [Double]?) {
+        guard let print else { return }
+        let score = VoiceCheck.similarity(print, VoiceCheck.average(voiceSamples))
+        let limit = voiceLimit
+        let numbers = "Voice match \(percent(score)), needs \(percent(limit))"
+        if score >= limit {
+            log(true, "Locked by your voice", numbers)
+            lockMac()
+        } else {
+            log(false, "Phrase heard, but not your voice", numbers)
+        }
+    }
+
+    // MARK: Activity
+    private static func loadActivity() -> [Activity] {
+        guard let data = UserDefaults.standard.data(forKey: "activity") else { return [] }
+        return (try? JSONDecoder().decode([Activity].self, from: data)) ?? []
+    }
+
+    private func log(_ good: Bool, _ title: String, _ detail: String) {
+        activity.insert(Activity(good: good, title: title, detail: detail), at: 0)
+        activity = Array(activity.prefix(30))
+        UserDefaults.standard.set(try? JSONEncoder().encode(activity), forKey: "activity")
+        status = title
+    }
+
+    func clearActivity() {
+        activity = []
+        UserDefaults.standard.removeObject(forKey: "activity")
+    }
+
+    private func percent(_ value: Double) -> String { "\(Int((max(value, 0) * 100).rounded()))%" }
+
+    private func logUnlock() {
+        guard enabled, auto else { return }
+        if let typedAt, Date().timeIntervalSince(typedAt) < 6 {
+            let face = "Face matched \(percent(seenSoFar.face ?? 0))"
+            log(true, handsWanted == 0 ? "Unlocked with your face" : "Unlocked with face and gesture",
+                handsWanted == 0 ? face : face + ", gesture matched")
+        } else {
+            log(false, "Unlocked with password or Touch ID", explanation())
+        }
+    }
+
+    private func explanation() -> String {
+        let look = seenSoFar
+        if !hasFace { return "No face recorded yet" }
+        if typedAt != nil { return "You were recognized, but the saved password was not accepted" }
+        if AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
+            return "The camera is not allowed. Turn it on in Privacy & Security, Camera"
+        }
+        if look.frames == 0 {
+            return Date().timeIntervalSince(lockedAt) < 3 ? "Unlocked before the camera was ready" : "The camera did not start"
+        }
+        if look.needed > 0 && look.hands == 0 { return "No hand was seen clearly" }
+        guard let face = look.face else { return "No face was seen" }
+        let limit = faceLimit
+        if face < limit { return "Face did not match (\(percent(face)), needs \(percent(limit)))" }
+        if look.needed == 0 { return leftover("Your face matched") }
+        if look.hands < look.needed { return "Face matched, but your gesture needs two hands" }
+        guard let gesture = look.gesture else { return "Face matched, but the hand was too far from it" }
+        if gesture >= 0.25 {
+            return String(format: "Face matched (%@), gesture did not (difference %.2f, limit 0.25)", percent(face), gesture)
+        }
+        return leftover("Face and gesture matched")
+    }
+
+    private func leftover(_ matched: String) -> String {
+        if password == nil { return matched + ", but no Mac password is saved" }
+        if !AXIsProcessTrusted() { return matched + ", but Accessibility is not allowed" }
+        return matched + " only briefly, hold still longer"
+    }
+
+    // Face alone has to match more closely than face with a gesture
+    private var faceLimit: Double { handsWanted == 0 ? 0.75 : 0.65 }
+
+    func eraseEverything() {
+        for key in ["gesture2", "faces2", "voiceprints", "phraseSeconds", "gesture", "faces"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        SecItemDelete(Vault.query as CFDictionary)
+        password = nil
+        voiceSamples = []
+        lesson = nil
+        teaching = false
+        keepVoice(false)
+        clearActivity()
+        status = "Saved face, gesture, voice and password erased"
+    }
+
+    private func keepVoice(_ on: Bool) {
+        voice = on
+        UserDefaults.standard.set(on, forKey: "voice")
+        if !on { heard = "" }
+        updateVoice()
+    }
+
+    func setPauseOnBattery(_ on: Bool) {
+        pauseOnBattery = on
+        UserDefaults.standard.set(on, forKey: "pauseOnBattery")
+        updateVoice()
+    }
+
+    private var onBattery: Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return false }
+        return source as String == kIOPMBatteryPowerKey
+    }
+
+    // What voice lock is doing now, in words
+    var voiceState: String {
+        if !enabled || !voice || voiceSamples.isEmpty { return "Off" }
+        if !PhraseListener.allowed { return "Needs permission" }
+        if ProcessInfo.processInfo.isLowPowerModeEnabled { return "Paused in Low Power Mode" }
+        if pauseOnBattery && onBattery { return "Paused on battery" }
+        return "Listening"
+    }
+
+    // The microphone is on only while it can be useful
+    private func updateVoice() {
+        powerTimer?.invalidate()
+        powerTimer = nil
+        if voice && pauseOnBattery {
+            let timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateVoice() }
+            }
+            timer.tolerance = 20
+            powerTimer = timer
+        }
+        let teachingNow = lesson != nil
+        guard teachingNow || voiceState == "Listening", !isLocked, !screenAsleep, !phrase.isEmpty,
+              PhraseListener.allowed else { return listener.stop() }
+
+        var rules = ListenRules()
+        rules.phrase = phrase
+        rules.teaching = teachingNow
+        if !teachingNow {
+            rules.voice = VoiceCheck.average(voiceSamples)
+            rules.closeEnough = voiceLimit - 0.12  // near misses are still checked, to explain them
+            let usual = UserDefaults.standard.double(forKey: "phraseSeconds")
+            if usual > 0 { rules.seconds = max(0.4, usual * 0.5)...(usual * 1.8 + 0.5) }
+        }
+        listener.start(rules) { [weak self] heard in
+            Task { @MainActor [weak self] in self?.hear(heard) }
+        }
+    }
+
+    private func hear(_ sound: Heard) {
+        guard !isLocked else { return }
+        switch sound {
+        case .level(let value):
+            if lesson != nil { level = value }
+        case .problem(let text):
+            status = text
+            lessonNote = text
+        case .words(let text, let match, let print, let seconds):
+            heard = text
+            if lesson != nil {
+                if match { learn(print, seconds) } else if !text.isEmpty {
+                    lessonNote = "I heard \u{201C}\(text)\u{201D}. Please say exactly \u{201C}\(phrase)\u{201D}"
+                }
+            } else if match, voice, enabled {
+                checkVoice(print)
+            }
+        }
+    }
+
+    func lockMac() {
+        let asked = Date()
+        // The system call behind Lock Screen; it needs no Accessibility permission
+        typealias LockCall = @convention(c) () -> Int32
+        if let library = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
+           let symbol = dlsym(library, "SACLockScreenImmediate") {
+            _ = unsafeBitCast(symbol, to: LockCall.self)()
+        } else {
+            pressLockKeys()
+        }
+        // If the Mac did not lock, try the keyboard shortcut, then listen again
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if lockedAt < asked && !screenIsLocked { pressLockKeys() }
+            try? await Task.sleep(for: .seconds(1.5))
+            if lockedAt < asked && !screenIsLocked {
+                status = "Heard the phrase, but could not lock the Mac"
+                updateVoice()
+            }
+        }
+    }
+
+    private func pressLockKeys() {  // Control + Command + Q
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: 12, keyDown: down)
+            event?.flags = [.maskControl, .maskCommand]
+            event?.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func startCamera(wantImage: Bool, needHands: Bool, _ use: @escaping @MainActor (Seen) -> Void) {
+        run += 1
+        cameraOn = true
+        let current = run
+        camera.start(wantImage: wantImage, needHands: needHands) { [weak self] seen in
+            Task { @MainActor [weak self] in
+                if self?.run == current { use(seen) }
+            }
+        }
+    }
+
+    private func stopCamera() {
+        run += 1
+        cameraOn = false
+        camera.stop()
+    }
+
+    // MARK: Recording
+    // How many hands unlocking needs: 0 is face only
+    private static func loadHands() -> Int {
+        if let saved = UserDefaults.standard.object(forKey: "unlockHands") as? Int { return saved }
+        let gestures = UserDefaults.standard.array(forKey: "gesture2") as? [[[Double]]] ?? []
+        return gestures.first?.count ?? 1
+    }
+
+    // What the recorder is set to, which is saved only with a new recording
+    @Published var recordHands = 1
+
+    func openRecorder() {
+        askForCamera { [weak self] in self?.showRecorder() }
+    }
+
+    private func showRecorder() {
+        if window == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 600),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.title = "Set up face unlock"
+            w.contentView = NSHostingView(rootView: Recorder(m: self))
+            w.center()
+            window = w
+        }
+        recordHands = handsWanted
+        note = ""
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        retake()
+    }
+
+    func setRecordHands(_ count: Int) {
+        recordHands = count
+        note = ""
+        retake()
+    }
+
+    // True when the picture has everything the chosen mode needs
+    var readyToCapture: Bool {
+        guard let live else { return false }
+        return !live.faces.isEmpty && live.hands.count >= recordHands
+    }
+
+    func retake() {
+        phase = .live
+        collecting = false
+        countdown = 0
+        shots = 0
+        burst = []
+        shot = nil
+        live = nil
+        captureID += 1
+        readySince = nil
+        autoAfter = Date().addingTimeInterval(note.isEmpty ? 1 : 2.5)
+        startCamera(wantImage: true, needHands: recordHands > 0) { [weak self] seen in
+            guard let self else { return }
+            if self.window?.isVisible != true { return self.stopCamera() }
+            self.picture = seen.image
+            self.live = seen
+            guard self.collecting else { return self.autoCapture() }
+            if Date().timeIntervalSince(self.captureStarted) > 10 {
+                self.note = self.recordHands == 2 ? "I couldn't see your face and both hands clearly. Try again."
+                    : self.recordHands == 1 ? "I couldn't see your face and hand clearly. Try again."
+                    : "I couldn't see your face clearly. Try again."
+                return self.retake()
+            }
+            guard !seen.faces.isEmpty, seen.hands.count >= self.recordHands else { return }
+            self.burst.append(seen)
+            self.shots = self.burst.count
+            if self.burst.count == Self.shotsNeeded { self.choose(seen) }
+        }
+    }
+
+    // Count down by itself once everything is in view, ignoring brief flickers
+    private func autoCapture() {
+        let now = Date()
+        if readyToCapture {
+            lastReady = now
+            if readySince == nil { readySince = now }
+        } else if now.timeIntervalSince(lastReady) > 0.8 {
+            readySince = nil
+            if countdown > 0 {  // the face or a hand left the picture
+                captureID += 1
+                countdown = 0
+            }
+        }
+        if countdown == 0, now > autoAfter, let readySince, now.timeIntervalSince(readySince) > 0.6 {
+            capture()
+        }
+    }
+
+    private func capture() {
+        note = ""
+        captureID += 1
+        let current = captureID
+        countdown = 3
+        Task {
+            for n in [3, 2, 1] {
+                countdown = n
+                try? await Task.sleep(for: .seconds(1))
+                guard current == captureID, phase == .live else { return }
+            }
+            countdown = 0
+            burst = []
+            captureStarted = Date()
+            collecting = true
+        }
+    }
+
+    private func choose(_ seen: Seen) {
+        stopCamera()
+        collecting = false
+        shot = seen
+        picture = seen.image
+        face = 0  // largest face preselected
+        let mine = seen.faces[0].box
+        let order = seen.hands.indices.sorted {
+            abs(seen.hands[$0].wrist.x - mine.midX) < abs(seen.hands[$1].wrist.x - mine.midX)
+        }
+        hands = Set(order.prefix(recordHands))
+        phase = .pick
+    }
+
+    func toggle(hand i: Int) {
+        if hands.contains(i) { hands.remove(i) } else {
+            if recordHands == 1 { hands = [] }
+            if hands.count < recordHands { hands.insert(i) }
+        }
+    }
+
+    func save() {
+        guard let shot, hands.count == recordHands else { return }
+        let at = CGPoint(x: shot.faces[face].box.midX, y: shot.faces[face].box.midY)
+        let picked = hands.map { shot.hands[$0].wrist }.sorted { $0.x < $1.x }
+        var poses: [[[Double]]] = [], prints: [[Double]] = []
+        for seen in burst {
+            func far(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
+            guard let f = seen.faces.min(by: {
+                far(CGPoint(x: $0.box.midX, y: $0.box.midY), at) < far(CGPoint(x: $1.box.midX, y: $1.box.midY), at)
+            }) else { continue }
+            let found = picked.compactMap { p in
+                seen.hands.filter { far($0.wrist, p) < 0.15 }.min { far($0.wrist, p) < far($1.wrist, p) }
+            }
+            if found.count == picked.count {
+                poses.append(found.map(\.pose))
+                prints.append(f.print)
+            }
+        }
+        guard prints.count >= 4 else {
+            note = "You moved too much. Hold still and try again."
+            return retake()
+        }
+        UserDefaults.standard.set(poses, forKey: "gesture2")
+        UserDefaults.standard.set(prints, forKey: "faces2")
+        UserDefaults.standard.set(recordHands, forKey: "unlockHands")
+        handsWanted = recordHands
+        phase = .saved
+        status = "Face unlock is set up"
+        setAuto(true)
+    }
+
+    func done() {
+        window?.close()
+        captureID += 1
+        countdown = 0
+        collecting = false
+        live = nil
+        stopCamera()
+    }
+
+    // MARK: Unlocking
+    func savePassword() {
+        let alert = NSAlert()
+        alert.messageText = "Enter your Mac login password"
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return }
+        if Vault.save(field.stringValue) {
+            password = field.stringValue
+            status = "Password saved"
+        }
+    }
+
+    func setAuto(_ on: Bool) {
+        auto = on
+        UserDefaults.standard.set(on, forKey: "auto")
+        status = on ? "Ready" : "Face unlock is off"
+    }
+
+    func setEnabled(_ on: Bool) {
+        enabled = on
+        UserDefaults.standard.set(!on, forKey: "disabled")  // stays after restart
+        status = on ? "Ready" : "Disabled"
+        if !on { unlocked() }
+        updateVoice()
+    }
+
+    func setLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            status = "Login item failed: \(error.localizedDescription)"
+        }
+        atLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    private func locked() {
+        guard enabled else { return }
+        attempts = 0
+        typedAt = nil
+        seenSoFar = Look()
+        done()
+        look()  // camera starts at once
+        timer?.invalidate()
+        // Keep trying for the first seconds; after a timeout, any key or touch starts the camera again
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if Date().timeIntervalSince(self.lockedAt) < 5 { return self.look() }
+                if let any = CGEventType(rawValue: ~0),
+                   CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any) < 0.6 {
+                    self.look()
+                }
+            }
+        }
+    }
+
+    private func unlocked() {
+        timer?.invalidate()
+        stopCamera()
+    }
+
+    private func look() {
+        let gestures = UserDefaults.standard.array(forKey: "gesture2") as? [[[Double]]] ?? []
+        let prints = UserDefaults.standard.array(forKey: "faces2") as? [[Double]] ?? []
+        let needed = Self.loadHands()
+        guard enabled, auto, isLocked, !screenAsleep, !cameraOn, attempts < 2, !prints.isEmpty,
+              needed == 0 || !gestures.isEmpty,
+              AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+        // Face only: wait for a key or touch, or the Mac would unlock again right after you lock it
+        if needed == 0 {
+            guard Date().timeIntervalSince(lockedAt) > 2, let any = CGEventType(rawValue: ~0),
+                  CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any) < 1 else { return }
+        }
+        streak = 0
+        startCamera(wantImage: false, needHands: needed > 0) { [weak self] seen in
+            guard let self else { return }
+            let good = self.matches(seen, gestures, prints)
+            self.streak = good ? self.streak + 1 : max(0, self.streak - 1)
+            if self.streak >= (needed == 0 ? 5 : 3) { self.unlock() }
+        }
+        let current = run
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            if self?.run == current { self?.stopCamera() }
+        }
+    }
+
+    private func matches(_ seen: Seen, _ gestures: [[[Double]]], _ prints: [[Double]]) -> Bool {
+        seenSoFar.frames += 1
+        seenSoFar.hands = max(seenSoFar.hands, seen.hands.count)
+        func score(_ face: Face) -> Double {
+            prints.map { VoiceCheck.similarity($0, face.print) }.max() ?? 0
+        }
+        let count = Self.loadHands()
+        seenSoFar.needed = count
+        guard let mine = seen.faces.max(by: { score($0) < score($1) }) else { return false }
+        let face = score(mine)
+        seenSoFar.face = max(seenSoFar.face ?? 0, face)
+        guard face >= faceLimit else { return false }
+        if count == 0 { return true }
+
+        func gap(_ hand: Hand, _ face: Face) -> Double {
+            hypot((hand.wrist.x - face.box.midX) * seen.aspect, hand.wrist.y - face.box.midY)
+        }
+        // Only hands near my face, and nearer to it than to anyone else's
+        let near = seen.hands.filter { hand in
+            gap(hand, mine) < mine.box.width * seen.aspect * 3.5
+                && seen.faces.allSatisfy { gap(hand, $0) >= gap(hand, mine) }
+        }.sorted { gap($0, mine) < gap($1, mine) }
+        guard near.count >= count else { return false }
+
+        // One recorded hand may match either hand shown; two are compared left to right
+        let choices: [[Hand]] = count == 1 ? near.map { [$0] }
+            : [near.prefix(count).sorted { $0.wrist.x < $1.wrist.x }]
+        var best = Double.infinity
+        for hands in choices {
+            for saved in gestures where saved.count == count {
+                var worst = 0.0
+                for i in 0..<count { worst = max(worst, difference(saved[i], hands[i].pose)) }
+                best = min(best, worst)
+            }
+        }
+        if best.isFinite { seenSoFar.gesture = min(seenSoFar.gesture ?? best, best) }
+        return best < 0.25
+    }
+
+    // Average distance between two poses, using only the joints visible in both
+    private func difference(_ a: [Double], _ b: [Double]) -> Double {
+        var joints: [Int] = []
+        var sizeA = 0.0, sizeB = 0.0
+        for i in stride(from: 0, to: min(a.count, b.count) - 1, by: 2) where a[i].isFinite && b[i].isFinite {
+            joints.append(i)
+            sizeA = max(sizeA, hypot(a[i], a[i + 1]))
+            sizeB = max(sizeB, hypot(b[i], b[i + 1]))
+        }
+        guard joints.count >= 14, sizeA > 0, sizeB > 0 else { return .infinity }
+        var total = 0.0
+        for i in joints {
+            total += hypot(a[i] / sizeA - b[i] / sizeB, a[i + 1] / sizeA - b[i + 1] / sizeB)
+        }
+        return total / Double(joints.count)
+    }
+
+    private func unlock() {
+        attempts += 1  // at most two password attempts per lock
+        stopCamera()
+        guard screenIsLocked, let password else {
+            if password == nil { log(false, "Could not unlock", "Save your Mac password in ConvenLock first") }
+            return
+        }
+        guard AXIsProcessTrusted() else {
+            attempts = 2
+            return log(false, "Could not unlock", "Allow ConvenLock under Privacy & Security, Accessibility")
+        }
+        typedAt = Date()
+        var wake = IOPMAssertionID(0)
+        IOPMAssertionDeclareUserActivity("ConvenLock unlock" as CFString, kIOPMUserActiveLocal, &wake)
+        func press(_ code: CGKeyCode, _ text: String? = nil, _ flags: CGEventFlags = []) {
+            for down in [true, false] {
+                let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+                event?.flags = flags
+                if let text {
+                    let units = Array(text.utf16)
+                    event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                }
+                event?.post(tap: .cghidEventTap)
+            }
+            usleep(10_000)
+        }
+        press(0, nil, .maskCommand)
+        password.forEach { press(0, String($0)) }
+        press(36)
+    }
+}
+
+struct Recorder: View {
+    @ObservedObject var m: Monitor
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Picker("Unlock with", selection: Binding(
+                get: { m.recordHands }, set: { m.setRecordHands($0) })) {
+                Text("Face only").tag(0)
+                Text("Face and one hand").tag(1)
+                Text("Face and two hands").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .disabled(m.phase == .live && m.shots > 0)
+
+            preview
+            Text(instruction).multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, minHeight: 36)
+            controls
+        }
+        .padding(20)
+        .frame(width: 720, height: 600)
+    }
+
+    private var preview: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 12).fill(.black)
+            if let picture = m.picture {
+                // Mirrored, so it behaves like a mirror
+                Image(decorative: picture, scale: 1).resizable().scaledToFit()
+                    .overlay { GeometryReader { g in marks(g.size) } }
+                    .scaleEffect(x: -1, y: 1)
+            } else {
+                ProgressView("Starting camera…")
+            }
+            if m.countdown > 0 {
+                Text("\(m.countdown)").font(.system(size: 110, weight: .bold)).foregroundStyle(.white)
+                    .shadow(radius: 8)
+            }
+            if m.phase == .saved {
+                VStack {
+                    Spacer()
+                    Label("Saved", systemImage: "checkmark.circle.fill")
+                        .font(.title3.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 8)
+                        .background(.green, in: Capsule())
+                        .padding(.bottom, 14)
+                }
+            }
+        }
+        .frame(width: 680, height: 382)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var instruction: String {
+        switch m.phase {
+        case .live:
+            if m.countdown > 0 { return "Hold still" }
+            if m.shots > 0 { return "Hold still, recording" }
+            if !m.note.isEmpty { return m.note }
+            if m.recordHands == 0 {
+                return "Look at the camera and it starts by itself. Face only is quickest, but a photo of you could unlock your Mac. After locking, press any key and look at the camera."
+            }
+            return m.recordHands == 1 ? "Look at the camera and hold one hand gesture beside your face. It starts by itself."
+                : "Look at the camera and hold a gesture with both hands, one on each side of your face. It starts by itself."
+        case .pick:
+            return m.recordHands == 0 ? "Save this one? Green is the face that will be saved. Click another face to change it."
+                : "Save this one? Green is your face and yellow is your gesture. Click a box to change what is saved."
+        case .saved:
+            return m.recordHands == 0 ? "This face will unlock your Mac" : "This face and gesture will unlock your Mac"
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        switch m.phase {
+        case .live:
+            if m.shots > 0 {
+                ProgressView(value: Double(m.shots), total: Double(Monitor.shotsNeeded)).frame(width: 260)
+            } else {
+                HStack(spacing: 18) {
+                    found("Face", (m.live?.faces.isEmpty == false))
+                    if m.recordHands > 0 {
+                        let count = min(m.live?.hands.count ?? 0, m.recordHands)
+                        found(m.recordHands == 1 ? "Hand" : "Hands \(count) of 2", count == m.recordHands)
+                    }
+                }
+            }
+        case .pick:
+            HStack {
+                Button("Retake") { m.retake() }.controlSize(.large)
+                Button("Save") { m.save() }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(m.hands.count != m.recordHands)
+            }
+        case .saved:
+            HStack {
+                Button("Retake") { m.retake() }.controlSize(.large)
+                Button("Done") { m.done() }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private func found(_ name: String, _ yes: Bool) -> some View {
+        Label(name, systemImage: yes ? "checkmark.circle.fill" : "circle")
+            .foregroundStyle(yes ? Color.green : Color.secondary)
+    }
+
+    @ViewBuilder private func marks(_ size: CGSize) -> some View {
+        if let seen = m.shot ?? m.live {
+            let fixed = m.shot != nil
+            ForEach(seen.faces.indices, id: \.self) { i in
+                mark(seen.faces[i].box, size, (fixed ? m.face == i : i == 0) ? .green : .red) {
+                    if m.phase == .pick { m.face = i }
+                }
+            }
+            ForEach(seen.hands.indices, id: \.self) { i in
+                mark(seen.hands[i].box, size, !fixed || m.hands.contains(i) ? .yellow : .gray) {
+                    if m.phase == .pick { m.toggle(hand: i) }
+                }
+            }
+        }
+    }
+
+    private func mark(_ box: CGRect, _ size: CGSize, _ color: Color, _ tap: @escaping () -> Void) -> some View {
+        RoundedRectangle(cornerRadius: 8).stroke(color, lineWidth: 3)
+            .contentShape(Rectangle())
+            .frame(width: box.width * size.width, height: box.height * size.height)
+            .onTapGesture(perform: tap)
+            .position(x: box.midX * size.width, y: (1 - box.midY) * size.height)
+    }
+}
+
+struct TeachVoiceView: View {
+    @ObservedObject var m: Monitor
+
+    private var finished: Bool { m.lesson == nil }
+    private var count: Int { m.lesson?.count ?? Monitor.lessons }
+
+    var body: some View {
+        VStack(spacing: 18) {
+            ZStack {
+                Circle().fill((finished ? Color.green : Color.accentColor).opacity(0.18))
+                    .frame(width: 96, height: 96)
+                    .scaleEffect(finished ? 1 : 1 + CGFloat(m.level) * 0.35)
+                    .animation(.easeOut(duration: 0.12), value: m.level)
+                Image(systemName: finished ? "checkmark" : "mic.fill")
+                    .font(.system(size: 34, weight: .semibold))
+                    .foregroundStyle(finished ? Color.green : Color.accentColor)
+            }
+            .frame(height: 130)
+
+            Text(finished ? "Your voice is saved" : "Teach ConvenLock your voice").font(.title2.bold())
+            if finished {
+                Text("Say \u{201C}\(m.phrase)\u{201D} to lock your Mac. Pause briefly before and after it.")
+                    .multilineTextAlignment(.center)
+            } else {
+                VStack(spacing: 8) {
+                    Text("Say this exact phrase \(Monitor.lessons) times, with a pause after each one:")
+                    Text("\u{201C}\(m.phrase)\u{201D}").font(.title3.bold())
+                }
+                .multilineTextAlignment(.center)
+            }
+            HStack(spacing: 10) {
+                ForEach(0..<Monitor.lessons, id: \.self) { i in
+                    Image(systemName: i < count ? "checkmark.circle.fill" : "circle")
+                        .font(.title2)
+                        .foregroundStyle(i < count ? Color.green : Color.secondary)
+                }
+            }
+            .accessibilityElement()
+            .accessibilityLabel("\(count) of \(Monitor.lessons) recorded")
+            if !finished {
+                Text(m.lessonNote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .frame(minHeight: 36)
+                Text("Other words are ignored. To use a different phrase, cancel and change it first.")
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            if finished {
+                Button("Done") { m.closeTeaching() }
+                    .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
+            } else {
+                Button("Cancel") { m.closeTeaching() }.controlSize(.large).keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 420)
+    }
+}
+
+// Shown the first time the app opens, and again from Options
+struct GuideView: View {
+    @ObservedObject var m: Monitor
+    @State private var step = 0
+    @State private var phrase = Monitor.shared.phrase
+    private let last = 4
+
+    private var done: Bool {
+        switch step {
+        case 1: return m.hasFace
+        case 2: return m.hasPassword && m.canType
+        case 3: return !m.voiceSamples.isEmpty
+        default: return true
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                ForEach(0...last, id: \.self) { i in
+                    Capsule().fill(i <= step ? Color.accentColor : Color.secondary.opacity(0.3))
+                        .frame(height: 4)
+                }
+            }
+            .padding(.horizontal, 30)
+            .padding(.top, 20)
+            .accessibilityElement()
+            .accessibilityLabel("Step \(step + 1) of \(last + 1)")
+
+            ScrollView {
+                VStack(spacing: 18) { page }
+                    .padding(30)
+                    .frame(maxWidth: .infinity)
+            }
+            Divider()
+            HStack {
+                if step > 0 { Button("Back") { step -= 1 } }
+                Spacer()
+                if step == 0 { Button("Skip Guide") { m.finishGuide() } }
+                Button(step == 0 ? "Start" : step == last ? "Finish" : done ? "Continue" : "Skip for Now") {
+                    if step == last { m.finishGuide() } else { step += 1 }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+            .controlSize(.large)
+            .padding(16)
+        }
+    }
+
+    @ViewBuilder private var page: some View {
+        switch step {
+        case 0:
+            heading("lock", "Welcome to ConvenLock", "Lock your Mac with your voice and unlock it with your face. Setting it up takes about two minutes.")
+            VStack(alignment: .leading, spacing: 14) {
+                point("faceid", "Save your face", "Choose face only, or face with one or two hands.")
+                point("key", "Let it unlock your Mac", "Save your Mac password and allow Accessibility once.")
+                point("mic", "Teach it your voice", "Pick a phrase and say it five times.")
+            }
+            note("This is for convenience, not strong security. A photo or recording may fool it, so keep your password and Touch ID as a backup.")
+        case 1:
+            heading("faceid", "Save your face", "Only this face will unlock your Mac.")
+            VStack(alignment: .leading, spacing: 14) {
+                number(1, "Click Set Up Face and allow the camera.")
+                number(2, "Choose face only, one hand or two hands. A hand gesture is safer than face only.")
+                number(3, "Hold still. It counts down from 3 and takes the picture by itself.")
+                number(4, "Check the picture, then click Save.")
+            }
+            Button(m.hasFace ? "Change Face…" : "Set Up Face…") { m.openRecorder() }.controlSize(.large)
+            asks([("Camera", "Allow")])
+            state(m.hasFace, "Your face is saved")
+        case 2:
+            heading("key", "Let it unlock your Mac", "macOS has no face unlock for apps, so ConvenLock types your password for you.")
+            VStack(alignment: .leading, spacing: 14) {
+                number(1, "Save the password you use to log in. It stays in your Mac's Keychain.")
+                number(2, "Click Allow Accessibility, then Open System Settings.")
+                number(3, "Turn on the switch next to ConvenLock. macOS may ask for your password or Touch ID.")
+            }
+            HStack {
+                Button("Save Password…") { m.savePassword() }
+                Button("Allow Accessibility…") { m.allowTyping() }.disabled(m.canType)
+            }
+            .controlSize(.large)
+            asks([("Controlling this computer", "Open System Settings"),
+                  ("Using your saved password in the keychain", "Always Allow")])
+            state(m.hasPassword, "Password saved")
+            state(m.canType, "Accessibility allowed")
+        case 3:
+            heading("mic", "Teach it your voice", "Say your phrase and the Mac locks. Other voices are ignored.")
+            VStack(alignment: .leading, spacing: 14) {
+                number(1, "Type a phrase of two or more words that you would not say by accident.")
+                number(2, "Click Teach My Voice and allow the microphone and speech recognition.")
+                number(3, "Say that exact phrase five times, with a short pause after each one.")
+            }
+            TextField("Lock phrase", text: $phrase, prompt: Text("jarvis lock my mac"))
+                .textFieldStyle(.roundedBorder).controlSize(.large).frame(width: 280)
+            Button(m.voiceSamples.isEmpty ? "Teach My Voice…" : "Teach Again…") {
+                if m.savePhrase(phrase) { m.teachVoice() }
+            }
+            .controlSize(.large)
+            asks([("Microphone", "Allow"), ("Speech recognition", "Allow")])
+            state(!m.voiceSamples.isEmpty, "Your voice is saved")
+        default:
+            heading("checkmark.circle", "How to use it", "ConvenLock keeps working when you close its window.")
+            VStack(alignment: .leading, spacing: 14) {
+                point("mic", "To lock", m.phrase.isEmpty ? "Say your phrase, or choose Lock Now from the lock icon."
+                      : "Say \u{201C}\(m.phrase)\u{201D}, with a short pause before and after it.")
+                point("faceid", "To unlock", m.handsWanted == 0 ? "Press any key and look at the camera."
+                      : "Look at the camera and hold the same gesture you saved.")
+                point("menubar.rectangle", "Lock icon", "Find it at the top right of your screen to open, turn off or quit ConvenLock.")
+                point("clock.arrow.circlepath", "If it doesn't unlock", "Use your password or Touch ID, then look under Recent activity to see why.")
+            }
+            note("After a restart, macOS always asks for your password first.")
+        }
+    }
+
+    private func heading(_ icon: String, _ title: String, _ text: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: icon).font(.system(size: 44, weight: .light)).foregroundStyle(Color.accentColor)
+                .frame(height: 56)
+            Text(title).font(.title.bold())
+            Text(text).foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.center)
+    }
+
+    private func point(_ icon: String, _ title: String, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon).font(.title3).foregroundStyle(Color.accentColor).frame(width: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.headline)
+                Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func number(_ n: Int, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text("\(n).").bold().foregroundStyle(Color.accentColor).frame(width: 20, alignment: .trailing)
+            Text(text).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+    }
+
+    // The questions macOS will show at this step, and the button to click
+    private func asks(_ questions: [(about: String, button: String)]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("macOS will ask you", systemImage: "hand.raised.fill").font(.headline)
+            ForEach(questions, id: \.about) { item in
+                HStack {
+                    Text(item.about).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Text("Click").foregroundStyle(.secondary)
+                    Text(item.button).bold().foregroundStyle(.white)
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7))
+                }
+            }
+            Text("If you see Always Allow, choose it, so macOS does not ask again. Don't choose Don't Allow or Deny, or this step won't work.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder private func state(_ yes: Bool, _ text: String) -> some View {
+        if yes { Label(text, systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct MainView: View {
+    @ObservedObject var m: Monitor
+    @State private var phrase = Monitor.shared.phrase
+    @State private var showTerms = false
+    @State private var confirmErase = false
+    @State private var showAll = false
+    @State private var checked = Date()  // refreshes the permission list
+    private let clock = Timer.publish(every: 2, tolerance: 1, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Group {
+            if m.guiding { GuideView(m: m).id(m.guiding) } else { main(checked) }
+        }
+        .frame(width: 460, height: 760)
+        .onReceive(clock) { time in
+            if NSApp.isActive { checked = time }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            checked = Date()
+        }
+        .sheet(isPresented: $showTerms) { TermsView() }
+        .sheet(isPresented: Binding(get: { m.teaching }, set: { if !$0 { m.closeTeaching() } })) {
+            TeachVoiceView(m: m)
+        }
+        .alert("Erase everything ConvenLock saved?", isPresented: $confirmErase) {
+            Button("Erase", role: .destructive) { m.eraseEverything() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes your saved face, gesture, voice, password and activity from this Mac.")
+        }
+    }
+
+    private func main(_ time: Date) -> some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 6) {
+                Image(systemName: m.enabled ? "lock" : "lock.slash")
+                    .font(.system(size: 38, weight: .light))
+                Text("ConvenLock").font(.title2.bold())
+                Text(m.status).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            .padding(.top, 14)
+            .padding(.horizontal, 20)
+            Form {
+                missing(time)
+                faceUnlock
+                voiceLock
+                options
+                recent
+            }
+            .formStyle(.grouped)
+            Divider()
+            footer
+        }
+        .onChange(of: m.phrase) { phrase = m.phrase }
+        .onAppear { phrase = m.phrase }
+    }
+
+    @ViewBuilder private func missing(_ time: Date) -> some View {
+        let needs = m.needs
+        if !needs.isEmpty {
+            Section("Finish setting up") {
+                ForEach(needs) { need in
+                    HStack {
+                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(need.title)
+                            Text(need.detail).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(need.button, action: need.action)
+                    }
+                }
+            }
+        }
+    }
+
+    private var faceUnlock: some View {
+        Section("Face unlock") {
+            LabeledContent("Unlocks with") {
+                Text(!m.hasFace ? "Not set up" : m.handsWanted == 0 ? "Face only"
+                     : m.handsWanted == 1 ? "Face and one hand" : "Face and two hands")
+                    .foregroundStyle(.secondary)
+                Button(m.hasFace ? "Change…" : "Set Up…") { m.openRecorder() }
+            }
+            Toggle("Unlock when I'm recognized", isOn: Binding(
+                get: { m.auto && m.hasFace }, set: { $0 && !m.hasFace ? m.openRecorder() : m.setAuto($0) }))
+            LabeledContent("Mac password") {
+                Button("Save…") { m.savePassword() }
+            }
+        }
+    }
+
+    private var voiceLock: some View {
+        Section("Voice lock") {
+            HStack {
+                TextField("Lock phrase", text: $phrase, prompt: Text("jarvis lock my mac"))
+                    .onSubmit { m.savePhrase(phrase) }
+                Button("Save") { m.savePhrase(phrase) }
+            }
+            LabeledContent("Your voice") {
+                Text(m.voiceSamples.isEmpty ? "Not saved" : "Saved").foregroundStyle(.secondary)
+                Button(m.voiceSamples.isEmpty ? "Teach…" : "Teach Again…") { m.teachVoice() }
+            }
+            Toggle("Lock when I say the phrase", isOn: Binding(
+                get: { m.voice && !m.voiceSamples.isEmpty }, set: { m.setVoice($0) }))
+            if m.voice && !m.voiceSamples.isEmpty {
+                Toggle("Pause voice lock on battery", isOn: Binding(
+                    get: { m.pauseOnBattery }, set: { m.setPauseOnBattery($0) }))
+                LabeledContent("Now", value: m.voiceState)
+            }
+        }
+    }
+
+    private var options: some View {
+        Section("Options") {
+            Toggle("Enable ConvenLock", isOn: Binding(
+                get: { m.enabled }, set: { m.setEnabled($0) }))
+            Toggle("Launch at login", isOn: Binding(
+                get: { m.atLogin }, set: { m.setLogin($0) }))
+            LabeledContent("Lock this Mac") {
+                Button("Lock Now") { m.lockMac() }
+            }
+            LabeledContent("Setup guide") {
+                Button("Show…") { m.guiding = true }
+            }
+            LabeledContent("Saved data") {
+                Button("Erase…") { confirmErase = true }
+            }
+        }
+    }
+
+    private var recent: some View {
+        Section {
+            if m.activity.isEmpty {
+                Text("Locks and unlocks will appear here").foregroundStyle(.secondary)
+            }
+            ForEach(showAll ? m.activity : Array(m.activity.prefix(3))) { item in
+                HStack(alignment: .top) {
+                    Image(systemName: item.good ? "checkmark.circle" : "exclamationmark.circle")
+                        .foregroundStyle(item.good ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                        Text(item.detail).font(.caption).foregroundStyle(.secondary)
+                        Text(item.time).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if m.activity.count > 3 {
+                Button(showAll ? "Show Less" : "Show All (\(m.activity.count))") { showAll.toggle() }
+                    .buttonStyle(.link)
+                    .frame(maxWidth: .infinity)
+            }
+        } header: {
+            HStack {
+                Text("Recent activity")
+                Spacer()
+                if !m.activity.isEmpty {
+                    Button("Clear") { m.clearActivity() }.buttonStyle(.link)
+                }
+            }
+        }
+    }
+
+    private var footer: some View {
+        ZStack {
+            VStack(spacing: 0) {
+                Text("Made by").font(.caption).foregroundStyle(.secondary)
+                Text("Manav Swarnkar").font(.title3.bold()).foregroundStyle(Color.accentColor)
+            }
+            .accessibilityElement(children: .combine)
+            HStack {
+                Button { showTerms = true } label: { Image(systemName: "questionmark") }
+                    .buttonBorderShape(.circle)
+                    .help("Terms and conditions")
+                    .accessibilityLabel("Terms and conditions")
+                Spacer()
+                Button("Quit") { NSApp.terminate(nil) }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+}
+
+struct TermsView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    private let terms: [(title: String, text: String)] = [
+        ("Using ConvenLock", "By using ConvenLock you agree to these terms. If you do not agree, quit the app and move it to the Trash."),
+        ("What it does", "ConvenLock locks your Mac when it hears your phrase in your voice, and unlocks it when it sees your face, with or without a hand gesture, as you choose. To unlock, it types the Mac password you saved."),
+        ("Convenience, not strong security", "Face, gesture and voice checks can make mistakes. A photo, a video, a recording or a person who looks or sounds like you may fool them. Using your face alone is the weakest choice. Do not rely on ConvenLock to protect sensitive information. Keep your password and Touch ID as a backup."),
+        ("Your responsibility", "Use ConvenLock only on a Mac you own or are allowed to manage, and record only your own face and voice, or those of someone who has agreed. Check your employer's or school's rules before using it on their Mac."),
+        ("Your data", "Everything stays on this Mac. Your password is kept in the macOS Keychain. Your face, gesture and voice are stored as numbers in the app's settings, and the activity list keeps the last 30 events. ConvenLock sends nothing to its developer. You can delete it all with Erase in the app."),
+        ("Camera and microphone", "The camera runs while you record and for short periods while the Mac is locked. The microphone runs while voice lock is on, the Mac is unlocked and its screen is awake. Short sounds are compared with your voice, and only those that sound like you are turned into words, on this Mac. Recordings are not saved."),
+        ("After a restart", "macOS always asks for your password after a restart, shutdown or logout. ConvenLock works only after you have logged in."),
+        ("No warranty", "ConvenLock is provided as is, without any warranty. As far as the law allows, the developer is not liable for lost data, lost access, unauthorized access or any other damage that comes from using it."),
+        ("Other people's work", "Face recognition uses FaceNet from facenet-pytorch (MIT License), trained on VGGFace2. Voice recognition uses the WeSpeaker ResNet34-LM model, trained on VoxCeleb, under CC BY 4.0, converted to Core ML."),
+        ("Changes", "These terms may change in a new version of the app. The current terms are always shown here.")
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Terms and Conditions").font(.title2.bold())
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(terms, id: \.title) { item in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.title).font(.headline)
+                            Text(item.text).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Text("Made by Manav Swarnkar").foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 420, height: 540)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    static weak var shared: AppDelegate?
+    private var window: NSWindow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        AppDelegate.shared = self
+        guard !openedFromInstaller() else { return }
+        ejectInstaller()
+        NSApp.setActivationPolicy(.accessory)
+        // Stay quiet when macOS starts the app at login
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let atLogin = event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+            == OSType(keyAELaunchedAsLogInItem)
+        if !atLogin { showWindow() }
+    }
+
+    // Opened inside the .dmg: ask to install it first
+    private func openedFromInstaller() -> Bool {
+        let path = Bundle.main.bundlePath
+        guard path.hasPrefix("/Volumes/") || path.contains("/AppTranslocation/") else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Install ConvenLock first"
+        alert.informativeText = "Drag ConvenLock into your Applications folder, then open it from there."
+        alert.addButton(withTitle: "OK")
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+        NSApp.terminate(nil)
+        return true
+    }
+
+    // The installer disk is no longer needed, so take it off the desktop
+    private func ejectInstaller() {
+        let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil) ?? []
+        for volume in volumes where volume.path.hasPrefix("/Volumes/ConvenLock") {
+            try? NSWorkspace.shared.unmountAndEjectDevice(at: volume)
+        }
+    }
+
+    // Opening the app again from Applications brings the window back
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        showWindow()
+        return false
+    }
+
+    func showWindow() {
+        if window == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 760),
+                             styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.title = "ConvenLock"
+            w.contentView = NSHostingView(rootView: MainView(m: Monitor.shared))
+            w.delegate = self
+            w.center()
+            window = w
+        }
+        NSApp.setActivationPolicy(.regular)  // Dock icon while the window is open
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+    }
+}
+
+@main
+struct ConvenLockApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @ObservedObject private var monitor = Monitor.shared
+
+    var body: some Scene {
+        MenuBarExtra("ConvenLock", systemImage: monitor.enabled ? "lock" : "lock.slash") {
+            if let last = monitor.activity.first { Text(last.short) }
+            Button("Open ConvenLock") { AppDelegate.shared?.showWindow() }
+            Button("Lock Now") { monitor.lockMac() }
+            Button(monitor.enabled ? "Disable" : "Enable") {
+                monitor.setEnabled(!monitor.enabled)
+            }
+            Button("Quit") { NSApp.terminate(nil) }
+        }
+    }
+}

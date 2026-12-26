@@ -1,0 +1,11 @@
+.DS_Store
+xcuserdata/
+DerivedData/
+build/
+*.dmg
+*.xcuserstate
+/ConvenLock.app/
+/*.zip
+/*.tgz
+/docs/buttons/
+/_to_delete/
