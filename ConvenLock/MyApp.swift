@@ -189,6 +189,7 @@ nonisolated enum Heard: Sendable {
     case level(Float)
     case words(String, match: Bool, print: [Double], seconds: Double)
     case problem(String)
+    case note(String)  // why a recording was not used, while teaching
 }
 
 nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
@@ -210,6 +211,7 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
     private var lastLevel = Date.distantPast
     private var lastBuffer = Date.distantPast
     private var noise: Float = -50
+    private var peak: Float = -70
 
     static func words(_ text: String) -> String {
         text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
@@ -296,10 +298,20 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
         let now = Date()
         let gap = Float(min(now.timeIntervalSince(lastBuffer), 0.2))
         lastBuffer = now
-        // Follow the room's background noise, faster when it never goes quiet
-        let level = max(connection.audioChannels.first?.averagePowerLevel ?? -70, -70)
-        noise = level < noise ? level : noise + gap * (tooLong ? 4 : 0.5)
-        let loud = level > max(-55, noise + 8)
+        let heard = Self.samples(sound)
+        let level = Self.loudness(heard)
+        // Follow the usual background noise of the room, not its quietest moment
+        if level < noise {
+            noise += (level - noise) * min(gap / 0.5, 1)
+        } else {
+            noise = min(level, noise + gap * (tooLong ? 6 : speaking ? 0.5 : 3))
+        }
+        var limit = max(-55, noise + 8)
+        if speaking {  // much quieter than your voice counts as a pause
+            peak = max(peak - gap * 4, level)
+            limit = max(limit, peak - 26)
+        }
+        let loud = level > limit
         if loud { lastLoud = now }
         if rules.teaching, now.timeIntervalSince(lastLevel) > 0.1 {
             lastLevel = now
@@ -307,16 +319,17 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
         }
 
         if speaking {
-            if !tooLong { clip += Self.samples(sound) }
+            if !tooLong { clip += heard }
             if clip.count > 16_000 * 6 {  // long talk, music or a video is never the phrase
                 tooLong = true
                 clip = []
             }
             if now.timeIntervalSince(lastLoud) > 0.6 { finish() }
         } else {
-            clip += Self.samples(sound)
+            clip += heard
             if loud {
                 speaking = true
+                peak = level
                 began = now
             } else if clip.count > 12_800 {
                 clip.removeFirst(clip.count - 6_400)  // keep the moment before the first word
@@ -334,6 +347,13 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
         if let busySince, Date().timeIntervalSince(busySince) > 5 {
             task?.cancel()
             self.busySince = nil
+        }
+        if rules.teaching {
+            if skip || seconds > rules.seconds.upperBound {
+                onHeard?(.note("That was too long. Say only your phrase, then pause"))
+            } else if seconds > 0.25 && seconds < rules.seconds.lowerBound {
+                onHeard?(.note("That was too short. Say the whole phrase"))
+            }
         }
         guard !skip, busySince == nil, rules.seconds.contains(seconds),
               let print = voiceCheck.voiceprint(sound) else { return }
@@ -364,15 +384,34 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
             guard let self, self.running else { return }
             if let result, result.isFinal {
                 self.busySince = nil
-                let text = Self.words(result.bestTranscription.formattedString)
-                let match = !self.rules.phrase.isEmpty && " \(text) ".contains(" \(self.rules.phrase) ")
+                // The recognizer may have heard the phrase but ranked another guess first
+                let guesses = result.transcriptions.map { Self.words($0.formattedString) }
+                let phrase = self.rules.phrase
+                let exact = phrase.isEmpty ? nil : guesses.first { " \($0) ".contains(" \(phrase) ") }
+                let text = exact ?? Self.words(result.bestTranscription.formattedString)
+                let match = exact != nil
+                if text.isEmpty, self.rules.teaching {
+                    self.onHeard?(.note("I couldn't make out the words. Say it a little louder"))
+                }
                 self.onHeard?(.words(text, match: match, print: print, seconds: seconds))
             } else if let error {
                 self.busySince = nil
                 let message = error.localizedDescription
-                if message.localizedCaseInsensitiveContains("dictation") { self.onHeard?(.problem(message)) }
+                if message.localizedCaseInsensitiveContains("dictation") {
+                    self.onHeard?(.problem(message))
+                } else if self.rules.teaching {
+                    self.onHeard?(.note("I couldn't make out the words. Say it a little louder"))
+                }
             }
         }
+    }
+
+    // 0 is the loudest possible sound, -70 is silence
+    private static func loudness(_ sound: [Float]) -> Float {
+        guard !sound.isEmpty else { return -70 }
+        var total: Float = 0
+        for value in sound { total += value * value }
+        return max(10 * log10(total / Float(sound.count) + 1e-10), -70)
     }
 
     private static func samples(_ sound: CMSampleBuffer) -> [Float] {
@@ -684,10 +723,13 @@ final class Monitor: ObservableObject {
             lessonNote = "Got it. Pause, then say it again"
             return
         }
-        guard lowestAgreement(samples) >= 0.45 else {
-            lesson = []
-            lessonSeconds = []
-            lessonNote = "Those sounded too different. Let's start again, somewhere quieter"
+        // Keep the good recordings and ask again only for the one that stands out
+        let scores = agreement(samples)
+        if let worst = scores.indices.min(by: { scores[$0] < scores[$1] }), scores[worst] < 0.3 {
+            samples.remove(at: worst)
+            lessonSeconds.remove(at: worst)
+            lesson = samples
+            lessonNote = "One of them sounded different. Say it once more, in your normal voice"
             return
         }
         lesson = nil
@@ -703,15 +745,15 @@ final class Monitor: ObservableObject {
     private var voiceLimit: Double { min(max(lowestAgreement(voiceSamples) - 0.15, 0.45), 0.6) }
 
     // How well each sample agrees with the others
-    private func lowestAgreement(_ samples: [[Double]]) -> Double {
-        var lowest = 1.0
-        for i in samples.indices {
+    private func agreement(_ samples: [[Double]]) -> [Double] {
+        samples.indices.map { i in
             var others = samples
             let one = others.remove(at: i)
-            lowest = min(lowest, VoiceCheck.similarity(one, VoiceCheck.average(others)))
+            return VoiceCheck.similarity(one, VoiceCheck.average(others))
         }
-        return lowest
     }
+
+    private func lowestAgreement(_ samples: [[Double]]) -> Double { agreement(samples).min() ?? 1 }
 
     private func checkVoice(_ print: [Double]?) {
         guard let print else { return }
@@ -868,6 +910,8 @@ final class Monitor: ObservableObject {
         case .problem(let text):
             status = text
             lessonNote = text
+        case .note(let text):
+            if lesson != nil { lessonNote = text }
         case .words(let text, let match, let print, let seconds):
             heard = text
             if lesson != nil {
