@@ -35,7 +35,7 @@ You need macOS 14 or later, a camera and a microphone.
 
 ## Set up
 
-A guide opens the first time and takes about two minutes. macOS asks a few questions on the way. **Click Allow each time, and choose Always Allow whenever you see it.**
+A guide opens the first time and takes about two minutes. macOS asks a few questions on the way. **Click Allow each time, and choose Always Allow whenever you see it.** A small hint on screen shows which button to click.
 
 ### 1. Save your face
 

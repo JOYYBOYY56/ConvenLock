@@ -17,6 +17,19 @@ if [ -e /Volumes/ConvenLock ]; then
   exit 1
 fi
 
+# Use the full Xcode app, even if the Mac is set to the command line tools.
+if ! xcodebuild -version >/dev/null 2>&1; then
+  xcode="/Applications/Xcode.app"
+  if [ ! -d "$xcode" ]; then
+    xcode="$(mdfind "kMDItemCFBundleIdentifier == 'com.apple.dt.Xcode'" | head -n 1)"
+  fi
+  if [ -z "$xcode" ]; then
+    echo "Xcode was not found. Install it from the App Store, then run this again."
+    exit 1
+  fi
+  export DEVELOPER_DIR="$xcode/Contents/Developer"
+fi
+
 echo "Building ConvenLock..."
 xcodebuild -project ConvenLock.xcodeproj -scheme ConvenLock -configuration Release \
   -destination "generic/platform=macOS" -derivedDataPath "$work/build" -quiet build

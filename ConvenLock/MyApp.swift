@@ -222,9 +222,15 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
     }
 
     func askPermission(_ done: @escaping @Sendable (Bool) -> Void) {
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { HintPanel.post(.microphone) }
         AVCaptureDevice.requestAccess(for: .audio) { microphone in
+            HintPanel.post(nil)
             guard microphone else { return done(false) }
-            SFSpeechRecognizer.requestAuthorization { speech in done(speech == .authorized) }
+            if SFSpeechRecognizer.authorizationStatus() == .notDetermined { HintPanel.post(.speech) }
+            SFSpeechRecognizer.requestAuthorization { speech in
+                HintPanel.post(nil)
+                done(speech == .authorized)
+            }
         }
     }
 
@@ -488,7 +494,14 @@ final class Monitor: ObservableObject {
     init() {
         // In the background, because macOS may stop here to ask about the keychain
         Task.detached {
+            // Still waiting after a second means macOS is asking, so show what to click
+            let hint = Task {
+                try await Task.sleep(for: .seconds(1))
+                HintPanel.post(.keychain)
+            }
             let saved = Vault.load()
+            hint.cancel()
+            HintPanel.post(nil)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 if self.password == nil { self.password = saved }
@@ -548,7 +561,9 @@ final class Monitor: ObservableObject {
     var canType: Bool { AXIsProcessTrusted() }
 
     func allowTyping() {
-        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) {
+            HintPanel.post(.accessibility)
+        }
     }
 
     func finishGuide() {
@@ -587,7 +602,9 @@ final class Monitor: ObservableObject {
     }
 
     private func askForCamera(_ next: @escaping @MainActor @Sendable () -> Void) {
+        if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined { HintPanel.post(.camera) }
         AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
+            HintPanel.post(nil)
             Task { @MainActor [weak self] in
                 if allowed { next() } else { self?.openPrivacy("Privacy_Camera") }
             }
@@ -1450,6 +1467,102 @@ struct TeachVoiceView: View {
     }
 }
 
+// MARK: Hints
+// A small pop-up that says what to click while macOS asks a question
+nonisolated enum Hint: Sendable {
+    case keychain, camera, microphone, speech, accessibility
+
+    var title: String {
+        switch self {
+        case .keychain: return "macOS is asking about your saved password"
+        case .camera: return "macOS is asking about the camera"
+        case .microphone: return "macOS is asking about the microphone"
+        case .speech: return "macOS is asking about speech recognition"
+        case .accessibility: return "Let ConvenLock unlock your Mac"
+        }
+    }
+
+    var steps: [String] {
+        switch self {
+        case .keychain: return ["Type your Mac password.", "Click **Always Allow**, so it does not ask again."]
+        case .camera: return ["Click **Allow**, so ConvenLock can see your face."]
+        case .microphone: return ["Click **Allow**, so ConvenLock can hear your phrase.", "One more question comes next."]
+        case .speech: return ["Click **Allow**, so ConvenLock can understand your phrase."]
+        case .accessibility: return ["Click **Open System Settings**.",
+                                     "Turn on the switch next to **ConvenLock**.",
+                                     "Already on? Select ConvenLock, click **\u{2212}**, then add it again with **+**."]
+        }
+    }
+}
+
+final class HintPanel {
+    static let shared = HintPanel()
+    private var panel: NSPanel?
+    private var timer: Timer?
+
+    // nil hides the hint
+    nonisolated static func post(_ hint: Hint?) {
+        DispatchQueue.main.async { MainActor.assumeIsolated { shared.show(hint) } }
+    }
+
+    private func show(_ hint: Hint?) {
+        timer?.invalidate()
+        timer = nil
+        panel?.orderOut(nil)
+        panel = nil
+        guard let hint else { return }
+
+        let view = NSHostingView(rootView: HintView(hint: hint))
+        let p = NSPanel(contentRect: NSRect(origin: .zero, size: view.fittingSize),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.contentView = view
+        p.isReleasedWhenClosed = false
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.hidesOnDeactivate = false
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        if let area = NSScreen.main?.visibleFrame {
+            p.setFrameOrigin(NSPoint(x: area.midX - p.frame.width / 2, y: area.minY + 40))
+        }
+        p.orderFrontRegardless()
+        panel = p
+
+        // macOS does not say when Accessibility is switched on, so check for up to three minutes
+        guard hint == .accessibility else { return }
+        let end = Date().addingTimeInterval(180)
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            if AXIsProcessTrusted() || Date() > end { HintPanel.post(nil) }
+        }
+    }
+}
+
+struct HintView: View {
+    let hint: Hint
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: "hand.point.up.left.fill").font(.title).foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(hint.title).font(.title3.bold())
+                ForEach(hint.steps.indices, id: \.self) { i in
+                    Text(LocalizedStringKey((hint.steps.count > 1 ? "\(i + 1). " : "") + hint.steps[i]))
+                        .font(.body).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+            Button { HintPanel.post(nil) } label: { Image(systemName: "xmark") }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .accessibilityLabel("Close hint")
+        }
+        .padding(18)
+        .frame(width: 440)
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.accentColor, lineWidth: 2))
+    }
+}
+
 // Shown the first time the app opens, and again from Options
 struct GuideView: View {
     @ObservedObject var m: Monitor
@@ -1562,6 +1675,9 @@ struct GuideView: View {
                 point("menubar.rectangle", "Lock icon", "Find it at the top right of your screen to open, turn off or quit ConvenLock.")
                 point("clock.arrow.circlepath", "If it doesn't unlock", "Use your password or Touch ID, then look under Recent activity to see why.")
             }
+            Toggle("Start ConvenLock every time I log in", isOn: Binding(
+                get: { m.atLogin }, set: { m.setLogin($0) }))
+                .toggleStyle(.switch)
             note("After a restart, macOS always asks for your password first.")
         }
     }
