@@ -191,6 +191,7 @@ nonisolated enum Heard: Sendable {
     case words(String, match: Bool, print: [Double], seconds: Double)
     case problem(String)
     case checking      // a recording ended and is being checked
+    case ignored(String)  // why a sound did not lock the Mac
     case note(String)  // why a recording was not used, while teaching
 }
 
@@ -358,6 +359,7 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
         if speaking {
             if !tooLong { clip += heard }
             if clip.count > 16_000 * 6 {  // long talk, music or a video is never the phrase
+                if !tooLong { onHeard?(.ignored("Nonstop sound, so the phrase cannot be picked out")) }
                 tooLong = true
                 clip = []
             }
@@ -376,7 +378,6 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
 
     private func finish() {
         let sound = clip
-        let seconds = lastLoud.timeIntervalSince(began)
         let skip = tooLong
         clip = []
         speaking = false
@@ -385,33 +386,48 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
             task?.cancel()
             self.busySince = nil
         }
-        guard !skip, busySince == nil, rules.seconds.contains(seconds),
-              let print = voiceCheck.voiceprint(sound) else { return }
-        guard VoiceCheck.similarity(print, rules.voice) >= rules.closeEnough else { return }
-        recognize(sound, print, seconds)
+        guard !skip, busySince == nil, let part = spokenPart(sound), part.seconds >= rules.seconds.lowerBound
+        else { return }
+        guard part.seconds <= rules.seconds.upperBound else {
+            onHeard?(.ignored("Too much talking at once. Pause, then say only your phrase"))
+            return
+        }
+        guard let print = voiceCheck.voiceprint(part.sound) else { return }
+        let same = VoiceCheck.similarity(print, rules.voice)
+        guard same >= rules.closeEnough else {
+            onHeard?(.ignored("Did not sound like you (\(Int(max(same, 0) * 100))%)"))
+            return
+        }
+        recognize(part.sound, print, part.seconds)
+    }
+
+    // The part with speech, with a little silence left on both sides
+    private func spokenPart(_ sound: [Float]) -> (sound: [Float], seconds: Double, loudest: Float)? {
+        let step = 320  // 20 ms
+        guard sound.count > step else { return nil }
+        let levels = stride(from: 0, to: sound.count - step, by: step).map {
+            Self.loudness(Array(sound[$0..<($0 + step)]))
+        }
+        guard let top = levels.max(),
+              let first = levels.firstIndex(where: { $0 > top - 25 }),
+              let last = levels.lastIndex(where: { $0 > top - 25 }) else { return nil }
+        let from = max(first * step - 6_400, 0), to = min((last + 1) * step + 6_400, sound.count)
+        return (Array(sound[from..<to]), Double((last - first + 1) * step) / 16_000, top)
     }
 
     // Cuts the recording down to the spoken part, then checks the words
     private func finishRecording() {
         let sound = clip
         clip = []
-        let step = 320  // 20 ms
-        let levels = stride(from: 0, to: sound.count - step, by: step).map {
-            Self.loudness(Array(sound[$0..<($0 + step)]))
-        }
-        guard let top = levels.max(), top > -55 else {
+        guard let part = spokenPart(sound), part.loudest > -55 else {
             onHeard?(.note("I can't hear anything from \(microphone). Check it in System Settings, Sound, Input"))
             return
         }
-        guard let first = levels.firstIndex(where: { $0 > top - 25 }),
-              let last = levels.lastIndex(where: { $0 > top - 25 }) else { return }
-        let seconds = Double((last - first + 1) * step) / 16_000
+        let spoken = part.sound, seconds = part.seconds
         guard seconds > 0.4 else {
             onHeard?(.note("That was too short. Click Record, then say the whole phrase"))
             return
         }
-        let from = max(first * step - 6_400, 0), to = min((last + 1) * step + 6_400, sound.count)
-        let spoken = Array(sound[from..<to])
         guard let print = voiceCheck.voiceprint(spoken) else {
             onHeard?(.note("That recording could not be used. Click Record and try again"))
             return
@@ -470,6 +486,9 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
                 let exact = guesses.first { guess in wanted.contains { " \(guess) ".contains(" \($0) ") } }
                 var text = exact ?? Self.words(result.bestTranscription.formattedString)
                 var match = exact != nil
+                if !match, !self.rules.teaching, guesses.contains(where: { guess in
+                    wanted.contains { Self.alike(guess, $0) >= 0.8 }
+                }) { match = true }
                 if self.rules.teaching {
                     if match { text = phrase }
                     if !match, let near = guesses.max(by: { Self.alike($0, phrase) < Self.alike($1, phrase) }),
@@ -490,6 +509,8 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
                     self.onHeard?(.problem(message))
                 } else if self.rules.teaching {
                     self.onHeard?(.note("I couldn't make out the words. Click Record and say it a little louder"))
+                } else {
+                    self.onHeard?(.ignored("Heard you, but could not make out the words"))
                 }
             }
         }
@@ -583,6 +604,7 @@ final class Monitor: ObservableObject {
     private var lessonWords: [String] = []
     private var lessonRetries = 0
     private var recordingID = 0
+    @Published var lastSound = "Nothing yet"
     enum Recording { case ready, listening, checking }
     @Published var recordingNow = Recording.ready
     private var captureStarted = Date.distantPast
@@ -924,6 +946,7 @@ final class Monitor: ObservableObject {
         let score = VoiceCheck.similarity(print, VoiceCheck.average(voiceSamples))
         let limit = voiceLimit
         let numbers = "Voice match \(percent(score)), needs \(percent(limit))"
+        lastSound = "Heard your phrase. " + numbers
         if score >= limit {
             log(true, "Locked by your voice", numbers)
             lockMac()
@@ -1058,9 +1081,9 @@ final class Monitor: ObservableObject {
         rules.heardAs = UserDefaults.standard.stringArray(forKey: "heardAs") ?? []
         if !teachingNow {
             rules.voice = VoiceCheck.average(voiceSamples)
-            rules.closeEnough = voiceLimit - 0.12  // near misses are still checked, to explain them
+            rules.closeEnough = voiceLimit - 0.2  // near misses are still checked, to explain them
             let usual = UserDefaults.standard.double(forKey: "phraseSeconds")
-            if usual > 0 { rules.seconds = max(0.4, usual * 0.5)...(usual * 1.8 + 0.5) }
+            if usual > 0 { rules.seconds = max(0.35, usual * 0.4)...(usual * 2 + 2.5) }
         }
         listener.start(rules) { [weak self] heard in
             Task { @MainActor [weak self] in self?.hear(heard) }
@@ -1076,6 +1099,8 @@ final class Monitor: ObservableObject {
             status = text
             lessonNote = text
             recordingNow = .ready
+        case .ignored(let text):
+            lastSound = text
         case .checking:
             if lesson != nil {
                 recordingNow = .checking
@@ -1093,6 +1118,9 @@ final class Monitor: ObservableObject {
                 }
             } else if match, voice, enabled {
                 checkVoice(print)
+            } else {
+                lastSound = text.isEmpty ? "Heard you, but could not make out the words"
+                    : "Heard \u{201C}\(text)\u{201D}, not your phrase"
             }
         }
     }
@@ -2132,6 +2160,9 @@ struct MainView: View {
                 Toggle("Pause voice lock on battery", isOn: Binding(
                     get: { m.pauseOnBattery }, set: { m.setPauseOnBattery($0) }))
                 LabeledContent("Now", value: m.voiceState)
+                LabeledContent("Last sound") {
+                    Text(m.lastSound).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                }
             }
         }
     }
