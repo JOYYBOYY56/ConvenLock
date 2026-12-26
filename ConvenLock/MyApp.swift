@@ -9,6 +9,7 @@ import ServiceManagement
 import Speech
 import CoreAudio
 import CoreMedia
+import Carbon.HIToolbox
 import IOKit.pwr_mgt
 import IOKit.ps
 
@@ -182,7 +183,7 @@ nonisolated struct ListenRules: Sendable {
     var heardAs: [String] = []     // how this Mac wrote down your phrase while you taught it
     var voice: [Double] = []       // empty while teaching
     var closeEnough = 0.0          // how similar a voice must be before words are checked
-    var seconds: ClosedRange<Double> = 0.5...4.5
+    var shortest = 0.35            // seconds; shorter sounds are clicks and coughs
     var teaching = false
 }
 
@@ -208,15 +209,16 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
 
     private var clip: [Float] = []
     private var speaking = false
-    private var tooLong = false
-    private var began = Date.distantPast
-    private var lastLoud = Date.distantPast
-    private var lastLevel = Date.distantPast
-    private var lastBuffer = Date.distantPast
-    private var noise: Float = -50
+    private var filtered: [Float] = []   // sound without low hum, waiting to be measured
+    private var hum: [Float] = [0, 0, 0, 0]
+    private var room: Float = -55        // how loud the room was last time
+    private var recent: [Float] = []     // loudness of the last six seconds
+    private var time = 0.0               // seconds of sound so far
+    private var lastLoud = 0.0
+    private var nonstop = 0              // checks made without a pause in between
     private var peak: Float = -70
     private var turn = 0          // ignores late answers from a cancelled check
-    private var recording: Date?  // set while the Record button is in use
+    private var recording: Double?  // set while the Record button is in use
     private var microphone = "microphone"
 
     static func words(_ text: String) -> String {
@@ -283,7 +285,8 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
             self.recording = nil
             self.clip = []
             self.speaking = false
-            self.tooLong = false
+            self.filtered = []
+            self.recent = Array(repeating: self.room, count: 8)
             self.session.startRunning()
         }
     }
@@ -298,7 +301,8 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
             self.clip = []
             self.speaking = false
             self.peak = -70
-            self.recording = Date()
+            self.recording = self.time
+            self.lastLoud = self.time
         }
     }
 
@@ -319,80 +323,72 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
     func captureOutput(_ output: AVCaptureOutput, didOutput sound: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         guard running else { return }
-        let now = Date()
-        let gap = Float(min(now.timeIntervalSince(lastBuffer), 0.2))
-        lastBuffer = now
         let heard = Self.samples(sound)
-        let level = Self.loudness(heard)
-        // Follow the usual background noise of the room, not its quietest moment
-        if level < noise {
-            noise += (level - noise) * min(gap / 0.5, 1)
-        } else {
-            noise = min(level, noise + gap * (tooLong ? 6 : speaking ? 0.5 : 3))
+        if !rules.teaching || recording != nil { clip += heard }
+        filtered += Self.withoutHum(heard, &hum)
+        // Tenths of a second, so one tiny bump does not count as speech
+        while filtered.count >= 1_600 {
+            let level = Self.loudness(Array(filtered.prefix(1_600)))
+            filtered.removeFirst(1_600)
+            time += 0.1
+            measure(level)
         }
-        var limit = max(-55, noise + 8)
-        if speaking {  // much quieter than your voice counts as a pause
-            peak = max(peak - gap * 4, level)
-            limit = max(limit, peak - 26)
+    }
+
+    private func measure(_ level: Float) {
+        // The quieter third of the last six seconds is the room itself, so any steady noise is ignored
+        recent.append(level)
+        if recent.count > 60 { recent.removeFirst() }
+        let noise = recent.sorted()[Int(Double(recent.count) * 0.3)]
+        room = noise
+        var limit = max(-62, noise + 7)
+        if speaking || recording != nil {
+            peak = max(peak, level)
+            limit = max(limit, peak - 22)
         }
         let loud = level > limit
-        if loud { lastLoud = now }
-        if rules.teaching, now.timeIntervalSince(lastLevel) > 0.1 {
-            lastLevel = now
-            onHeard?(.level(min(max((level + 55) / 45, 0), 1)))
-        }
+        if loud { lastLoud = time }
 
         if rules.teaching {  // only the Record button records here
+            onHeard?(.level(min(max((level + 60) / 45, 0), 1)))
             guard let recording else { return }
-            clip += heard
-            peak = max(peak, level)
-            let spoke = peak > max(-50, noise + 12)
-            if level > peak - 22 { lastLoud = now }
-            let time = now.timeIntervalSince(recording)
-            if time > 5 || (spoke && time > 1.2 && now.timeIntervalSince(lastLoud) > 0.9) {
+            let passed = time - recording
+            if passed > 5 || (peak > max(-55, noise + 10) && passed > 1.2 && time - lastLoud > 0.9) {
                 self.recording = nil
                 finishRecording()
             }
-            return
-        }
-
-        if speaking {
-            if !tooLong { clip += heard }
-            if clip.count > 16_000 * 6 {  // long talk, music or a video is never the phrase
-                if !tooLong { onHeard?(.ignored("Nonstop sound, so the phrase cannot be picked out")) }
-                tooLong = true
-                clip = []
+        } else if speaking {
+            if time - lastLoud > 0.55 {
+                speaking = false
+                nonstop = 0
+                finish()
+            } else if clip.count > 16_000 * 4 {
+                // Still going: check what there is, and keep the end in case the phrase is not over
+                let end = Array(clip.suffix(25_600))
+                nonstop += 1
+                // In a long talk or music, save power and wait for a pause before checking again
+                if nonstop <= 2 { finish() }
+                clip = end
+                peak -= 6
             }
-            if now.timeIntervalSince(lastLoud) > 0.6 { finish() }
-        } else {
-            clip += heard
-            if loud {
-                speaking = true
-                peak = level
-                began = now
-            } else if clip.count > 12_800 {
-                clip.removeFirst(clip.count - 6_400)  // keep the moment before the first word
-            }
+        } else if loud {
+            speaking = true
+            nonstop = 0
+            peak = level
+        } else if clip.count > 12_800 {
+            clip.removeFirst(clip.count - 6_400)  // keep the moment before the first word
         }
     }
 
     private func finish() {
         let sound = clip
-        let skip = tooLong
         clip = []
-        speaking = false
-        tooLong = false
         if let busySince, Date().timeIntervalSince(busySince) > 5 {
             task?.cancel()
             self.busySince = nil
         }
-        guard !skip, busySince == nil, let part = spokenPart(sound), part.seconds >= rules.seconds.lowerBound
-        else { return }
-        guard part.seconds <= rules.seconds.upperBound else {
-            onHeard?(.ignored("Too much talking at once. Pause, then say only your phrase"))
-            return
-        }
-        guard let print = voiceCheck.voiceprint(part.sound) else { return }
+        guard busySince == nil, let part = spokenPart(sound), part.seconds >= rules.shortest,
+              let print = voiceCheck.voiceprint(part.sound) else { return }
         let same = VoiceCheck.similarity(print, rules.voice)
         guard same >= rules.closeEnough else {
             onHeard?(.ignored("Did not sound like you (\(Int(max(same, 0) * 100))%)"))
@@ -401,12 +397,26 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
         recognize(part.sound, print, part.seconds)
     }
 
+    // Removes rumble from fans, traffic and the desk before loudness is measured
+    private static func withoutHum(_ sound: [Float], _ state: inout [Float]) -> [Float] {
+        let keep: Float = 0.944  // about 150 Hz at 16 kHz, applied twice
+        return sound.map { value in
+            state[1] = keep * (state[1] + value - state[0])
+            state[0] = value
+            state[3] = keep * (state[3] + state[1] - state[2])
+            state[2] = state[1]
+            return state[3]
+        }
+    }
+
     // The part with speech, with a little silence left on both sides
     private func spokenPart(_ sound: [Float]) -> (sound: [Float], seconds: Double, loudest: Float)? {
         let step = 320  // 20 ms
         guard sound.count > step else { return nil }
-        let levels = stride(from: 0, to: sound.count - step, by: step).map {
-            Self.loudness(Array(sound[$0..<($0 + step)]))
+        var state: [Float] = [0, 0, 0, 0]
+        let clean = Self.withoutHum(sound, &state)
+        let levels = stride(from: 0, to: clean.count - step, by: step).map {
+            Self.loudness(Array(clean[$0..<($0 + step)]))
         }
         guard let top = levels.max(),
               let first = levels.firstIndex(where: { $0 > top - 25 }),
@@ -419,7 +429,7 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
     private func finishRecording() {
         let sound = clip
         clip = []
-        guard let part = spokenPart(sound), part.loudest > -55 else {
+        guard let part = spokenPart(sound), part.loudest > -58 else {
             onHeard?(.note("I can't hear anything from \(microphone). Check it in System Settings, Sound, Input"))
             return
         }
@@ -579,6 +589,34 @@ struct Activity: Codable, Identifiable {
     }
 }
 
+// A keyboard shortcut that works in every app. macOS needs no permission for it.
+final class Shortcut {
+    static let shared = Shortcut()
+    static let choices: [(name: String, key: Int)] = [
+        ("Control + Option + L", kVK_ANSI_L), ("Control + Option + K", kVK_ANSI_K),
+        ("Control + Option + V", kVK_ANSI_V), ("Control + Option + M", kVK_ANSI_M)]
+    private var registered: EventHotKeyRef?
+    private var handler: EventHandlerRef?
+
+    // nil turns the shortcut off
+    @discardableResult func use(_ key: Int?) -> Bool {
+        if let registered { UnregisterEventHotKey(registered) }
+        registered = nil
+        guard let key else { return true }
+        if handler == nil {
+            var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                        eventKind: UInt32(kEventHotKeyPressed))
+            InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+                DispatchQueue.main.async { MainActor.assumeIsolated { Monitor.shared.summon() } }
+                return noErr
+            }, 1, &pressed, nil, &handler)
+        }
+        let id = EventHotKeyID(signature: OSType(0x434C_4F4B), id: 1)
+        return RegisterEventHotKey(UInt32(key), UInt32(controlKey | optionKey), id,
+                                   GetApplicationEventTarget(), 0, &registered) == noErr
+    }
+}
+
 final class Monitor: ObservableObject {
     static let shared = Monitor()
     @Published var enabled = !UserDefaults.standard.bool(forKey: "disabled")
@@ -605,6 +643,13 @@ final class Monitor: ObservableObject {
     private var lessonRetries = 0
     private var recordingID = 0
     @Published var lastSound = "Nothing yet"
+    // Off: the microphone is used only from the shortcut until the Mac locks
+    @Published var alwaysListen = UserDefaults.standard.bool(forKey: "alwaysListen")
+    @Published var shortcut = UserDefaults.standard.object(forKey: "shortcut") as? Int ?? kVK_ANSI_L
+    @Published private(set) var summoned = false
+    private var summonID = 0
+    @Published var lastMatched = false  // those words were the lock phrase
+    @Published var lastWords = ""  // your last words, written out; kept only until the app quits
     enum Recording { case ready, listening, checking }
     @Published var recordingNow = Recording.ready
     private var captureStarted = Date.distantPast
@@ -700,6 +745,61 @@ final class Monitor: ObservableObject {
             MainActor.assumeIsolated { self?.updateVoice() }
         }
         updateVoice()
+        updateShortcut()
+    }
+
+    // MARK: Shortcut
+    var shortcutName: String { Shortcut.choices.first { $0.key == shortcut }?.name ?? "" }
+
+    var howToLock: String {
+        alwaysListen ? "Say \u{201C}\(phrase)\u{201D}, with a short pause before and after it."
+            : "Press \(shortcutName), then say \u{201C}\(phrase)\u{201D}. Press it again to cancel. It turns off when the Mac locks."
+    }
+
+    private func updateShortcut() {
+        if !Shortcut.shared.use(voice && !alwaysListen ? shortcut : nil) {
+            status = "Another app uses \(shortcutName). Choose a different shortcut"
+        }
+    }
+
+    func setAlwaysListen(_ on: Bool) {
+        alwaysListen = on
+        UserDefaults.standard.set(on, forKey: "alwaysListen")
+        endSummon()
+        updateShortcut()
+    }
+
+    func setShortcut(_ key: Int) {
+        shortcut = key
+        UserDefaults.standard.set(key, forKey: "shortcut")
+        updateShortcut()
+    }
+
+    // Pressed once: listen until the Mac locks. Pressed again: stop.
+    func summon() {
+        guard enabled, voice, !alwaysListen, !voiceSamples.isEmpty, lesson == nil, !isLocked else { return }
+        guard PhraseListener.allowed else {
+            AppDelegate.shared?.showWindow()
+            return
+        }
+        if summoned { return endSummon() }
+        summoned = true
+        summonID += 1
+        let id = summonID
+        updateVoice()
+        HintPanel.post(.speak)
+        Task {
+            // Only the message goes away; the microphone in the menu bar shows it is still on
+            try? await Task.sleep(for: .seconds(5))
+            if id == summonID, summoned { HintPanel.post(nil) }
+        }
+    }
+
+    private func endSummon() {
+        guard summoned else { return updateVoice() }
+        summoned = false
+        updateVoice()
+        HintPanel.post(nil)
     }
 
     // MARK: Permissions
@@ -902,7 +1002,7 @@ final class Monitor: ObservableObject {
         guard samples.count >= Self.lessons else {
             NSSound(named: "Pop")?.play()
             lesson = samples
-            lessonNote = "Got it. Click Record and say it again"
+            lessonNote = "I heard \u{201C}\(text)\u{201D}. Click Record and say it again"
             return
         }
         // Ask again for a recording that stands out, but only twice, so this always finishes
@@ -946,9 +1046,10 @@ final class Monitor: ObservableObject {
         let score = VoiceCheck.similarity(print, VoiceCheck.average(voiceSamples))
         let limit = voiceLimit
         let numbers = "Voice match \(percent(score)), needs \(percent(limit))"
-        lastSound = "Heard your phrase. " + numbers
+        lastSound = score >= limit ? "Your phrase. " + numbers : "Your phrase, but not close enough to your voice. " + numbers
         if score >= limit {
             log(true, "Locked by your voice", numbers)
+            endSummon()
             lockMac()
         } else {
             log(false, "Phrase heard, but not your voice", numbers)
@@ -1037,6 +1138,7 @@ final class Monitor: ObservableObject {
         UserDefaults.standard.set(on, forKey: "voice")
         if !on { heard = "" }
         updateVoice()
+        updateShortcut()
     }
 
     func setPauseOnBattery(_ on: Bool) {
@@ -1055,6 +1157,7 @@ final class Monitor: ObservableObject {
     var voiceState: String {
         if !enabled || !voice || voiceSamples.isEmpty { return "Off" }
         if !PhraseListener.allowed { return "Needs permission" }
+        if !alwaysListen { return summoned ? "Listening" : "Off until you press \(shortcutName)" }
         if ProcessInfo.processInfo.isLowPowerModeEnabled { return "Paused in Low Power Mode" }
         if pauseOnBattery && onBattery { return "Paused on battery" }
         return "Listening"
@@ -1064,7 +1167,7 @@ final class Monitor: ObservableObject {
     private func updateVoice() {
         powerTimer?.invalidate()
         powerTimer = nil
-        if voice && pauseOnBattery {
+        if voice && alwaysListen && pauseOnBattery {
             let timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated { self?.updateVoice() }
             }
@@ -1083,7 +1186,7 @@ final class Monitor: ObservableObject {
             rules.voice = VoiceCheck.average(voiceSamples)
             rules.closeEnough = voiceLimit - 0.2  // near misses are still checked, to explain them
             let usual = UserDefaults.standard.double(forKey: "phraseSeconds")
-            if usual > 0 { rules.seconds = max(0.35, usual * 0.4)...(usual * 2 + 2.5) }
+            if usual > 0 { rules.shortest = min(max(0.35, usual * 0.4), 0.8) }
         }
         listener.start(rules) { [weak self] heard in
             Task { @MainActor [weak self] in self?.hear(heard) }
@@ -1100,7 +1203,7 @@ final class Monitor: ObservableObject {
             lessonNote = text
             recordingNow = .ready
         case .ignored(let text):
-            lastSound = text
+            if lastSound != text { lastSound = text }  // no needless redrawing
         case .checking:
             if lesson != nil {
                 recordingNow = .checking
@@ -1111,6 +1214,10 @@ final class Monitor: ObservableObject {
             if lesson != nil { lessonNote = text }
         case .words(let text, let match, let print, let seconds):
             heard = text
+            if !text.isEmpty {
+                lastWords = text
+                lastMatched = match
+            }
             if lesson != nil {
                 recordingNow = .ready
                 if match { learn(print, seconds, text) } else if !text.isEmpty {
@@ -1120,7 +1227,7 @@ final class Monitor: ObservableObject {
                 checkVoice(print)
             } else {
                 lastSound = text.isEmpty ? "Heard you, but could not make out the words"
-                    : "Heard \u{201C}\(text)\u{201D}, not your phrase"
+                    : "Not your phrase"
             }
         }
     }
@@ -1383,6 +1490,7 @@ final class Monitor: ObservableObject {
     }
 
     private func locked() {
+        if summoned { endSummon() }  // off until the shortcut is pressed again
         guard enabled else { return }
         attempts = 0
         typedAt = nil
@@ -1676,7 +1784,7 @@ struct TeachVoiceView: View {
 
             Text(finished ? "Your voice is saved" : "Teach ConvenLock your voice").font(.title2.bold())
             if finished {
-                Text("Say \u{201C}\(m.phrase)\u{201D} to lock your Mac. Pause briefly before and after it.")
+                Text("To lock your Mac: " + m.howToLock)
                     .multilineTextAlignment(.center)
             } else {
                 VStack(spacing: 8) {
@@ -1723,6 +1831,7 @@ struct TeachVoiceView: View {
 // A small pop-up that says what to click while macOS asks a question
 nonisolated enum Hint: Sendable {
     case keychain, camera, microphone, speech, accessibility  // while macOS asks
+    case speak         // after the shortcut
     case login, ready                                          // things worth knowing
 
     var title: String {
@@ -1734,6 +1843,7 @@ nonisolated enum Hint: Sendable {
         case .accessibility: return "Let ConvenLock unlock your Mac"
         case .login: return "Launch at login is off"
         case .ready: return "Voice lock is on"
+        case .speak: return "Listening\u{2026} Say your lock phrase"
         }
     }
 
@@ -1741,6 +1851,7 @@ nonisolated enum Hint: Sendable {
         switch self {
         case .login: return "exclamationmark.triangle.fill"
         case .ready: return "lightbulb.fill"
+        case .speak: return "mic.fill"
         default: return "hand.point.up.left.fill"
         }
     }
@@ -1756,9 +1867,10 @@ nonisolated enum Hint: Sendable {
                                      "Already on? Select ConvenLock, click **\u{2212}**, then add it again with **+**."]
         case .login: return ["In ConvenLock, turn on **Launch at login**. Without it, nothing works after a restart.",
                              "After a restart, type your Mac password once. After that, your face and voice work by themselves."]
-        case .ready: return ["Pause for a second, say your phrase, then pause again.",
+        case .speak: return ["It turns off when your Mac locks. Press the shortcut again to cancel."]
+        case .ready: return ["Press your shortcut, **Control + Option + L** unless you changed it. Then say your phrase.",
                              "Talk normally, near your Mac. Music, TV or other people talking can hide your voice.",
-                             "It does not listen while the Mac is locked, asleep or in Low Power Mode."]
+                             "Listening turns off when the Mac locks. To cancel it sooner, press the shortcut again."]
         }
     }
 }
@@ -1960,8 +2072,7 @@ struct GuideView: View {
         default:
             heading("checkmark.circle", "How to use it", "ConvenLock keeps working when you close its window.")
             VStack(alignment: .leading, spacing: 14) {
-                point("mic", "To lock", m.phrase.isEmpty ? "Say your phrase, or choose Lock Now from the lock icon."
-                      : "Say \u{201C}\(m.phrase)\u{201D}, with a short pause before and after it.")
+                point("mic", "To lock", m.howToLock)
                 point("faceid", "To unlock", m.handsWanted == 0 ? "Press any key and look at the camera."
                       : "Look at the camera and hold the same gesture you saved.")
                 point("menubar.rectangle", "Lock icon", "Find it at the top right of your screen to open, turn off or quit ConvenLock.")
@@ -2068,15 +2179,8 @@ struct MainView: View {
 
     private func main(_ time: Date) -> some View {
         VStack(spacing: 0) {
-            VStack(spacing: 6) {
-                Image(systemName: m.enabled ? "lock" : "lock.slash")
-                    .font(.system(size: 38, weight: .light))
-                Text("ConvenLock").font(.title2.bold())
-                Text(m.status).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            }
-            .padding(.top, 14)
-            .padding(.horizontal, 20)
             Form {
+                badge
                 missing(time)
                 faceUnlock
                 voiceLock
@@ -2089,6 +2193,20 @@ struct MainView: View {
         }
         .onChange(of: m.phrase) { phrase = m.phrase }
         .onAppear { phrase = m.phrase }
+    }
+
+    // Part of the list, so it scrolls away with everything else
+    private var badge: some View {
+        Section {
+            VStack(spacing: 6) {
+                Image(systemName: m.enabled ? "lock" : "lock.slash")
+                    .font(.system(size: 38, weight: .light))
+                Text("ConvenLock").font(.title2.bold())
+                Text(m.status).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .listRowBackground(Color.clear)
+        }
     }
 
     @ViewBuilder private func missing(_ time: Date) -> some View {
@@ -2132,6 +2250,18 @@ struct MainView: View {
         if m.savePhrase(phrase) { phrase = m.phrase }
     }
 
+    // The lock phrase is highlighted: black on white in dark mode, white on black in light mode
+    private var lastHeard: AttributedString {
+        guard !m.lastWords.isEmpty else { return AttributedString("Nothing yet") }
+        var text = AttributedString(m.lastWords)
+        if m.lastMatched {
+            let part = text.range(of: m.phrase) ?? text.startIndex..<text.endIndex
+            text[part].backgroundColor = Color.primary
+            text[part].foregroundColor = Color(nsColor: .windowBackgroundColor)
+        }
+        return text
+    }
+
     private func tip(_ text: String) -> some View {
         Text(text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
@@ -2157,10 +2287,27 @@ struct MainView: View {
             Toggle("Lock when I say the phrase", isOn: Binding(
                 get: { m.voice && !m.voiceSamples.isEmpty }, set: { m.setVoice($0) }))
             if m.voice && !m.voiceSamples.isEmpty {
-                Toggle("Pause voice lock on battery", isOn: Binding(
-                    get: { m.pauseOnBattery }, set: { m.setPauseOnBattery($0) }))
-                LabeledContent("Now", value: m.voiceState)
-                LabeledContent("Last sound") {
+                Picker("Listen", selection: Binding(
+                    get: { m.alwaysListen }, set: { m.setAlwaysListen($0) })) {
+                    Text("After I press the shortcut").tag(false)
+                    Text("All the time").tag(true)
+                }
+                if m.alwaysListen {
+                    Toggle("Pause voice lock on battery", isOn: Binding(
+                        get: { m.pauseOnBattery }, set: { m.setPauseOnBattery($0) }))
+                } else {
+                    Picker("Shortcut", selection: Binding(
+                        get: { m.shortcut }, set: { m.setShortcut($0) })) {
+                        ForEach(Shortcut.choices, id: \.key) { Text($0.name).tag($0.key) }
+                    }
+                }
+                tip(m.howToLock)
+                LabeledContent("Microphone", value: m.voiceState)
+                LabeledContent("Last heard") {
+                    Text(lastHeard)
+                        .font(.body.bold()).multilineTextAlignment(.trailing)
+                }
+                LabeledContent("Result") {
                     Text(m.lastSound).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
                 }
             }
@@ -2353,7 +2500,7 @@ struct ConvenLockApp: App {
     @ObservedObject private var monitor = Monitor.shared
 
     var body: some Scene {
-        MenuBarExtra("ConvenLock", systemImage: !monitor.enabled ? "lock.slash"
+        MenuBarExtra("ConvenLock", systemImage: !monitor.enabled ? "lock.slash" : monitor.summoned ? "mic.fill"
                      : monitor.needs.isEmpty ? "lock" : "lock.trianglebadge.exclamationmark") {
             let missing = monitor.unfinished + monitor.needs
             if !missing.isEmpty {
@@ -2362,6 +2509,10 @@ struct ConvenLockApp: App {
                         Button("\u{26A0} " + need.title + "\u{2026}") { AppDelegate.shared?.showWindow() }
                     }
                 }
+            }
+            if monitor.voice {
+                Text("Last heard: " + (monitor.lastWords.isEmpty ? "nothing yet"
+                     : "\u{201C}\(monitor.lastWords.prefix(40))\u{201D}"))
             }
             if let last = monitor.activity.first { Text(last.short) }
             Text("After a restart, unlock once with your password")
