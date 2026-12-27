@@ -144,8 +144,15 @@ nonisolated final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDe
 // Turns a short recording into numbers describing whose voice it is
 nonisolated final class VoiceCheck: @unchecked Sendable {
     static let length = 48_000  // 3 seconds at 16 kHz
-    private lazy var model: MLModel? = Bundle.main.url(forResource: "VoiceNet", withExtension: "mlmodelc")
-        .flatMap { try? MLModel(contentsOf: $0, configuration: Self.exact) }
+    private var loaded: MLModel?
+
+    // Loaded once, the first time it is needed
+    private var model: MLModel? {
+        if loaded == nil, let url = Bundle.main.url(forResource: "VoiceNet", withExtension: "mlmodelc") {
+            loaded = try? MLModel(contentsOf: url, configuration: Self.exact)
+        }
+        return loaded
+    }
 
     // The processor keeps full precision. It runs only for a moment after someone speaks.
     private static var exact: MLModelConfiguration {
@@ -751,6 +758,7 @@ struct Activity: Codable, Identifiable {
 // A forgotten PIN is reset with Touch ID or the Mac password.
 enum CodeLock {
     private static var asking = false
+    static var purpose = "open ConvenLock"  // what a wrong PIN was typed for
     private static let store = UserDefaults.standard
 
     static var isSet: Bool { store.data(forKey: "codeHash") != nil }
@@ -767,16 +775,17 @@ enum CodeLock {
         guard !asking else { return false }
         asking = true
         defer { asking = false }
+        purpose = reason.hasPrefix("To ") ? String(reason.dropFirst(3)) : reason
         var note = reason
         while true {
-            switch prompt("Enter your ConvenLock PIN", note, ["OK", "Cancel", "Forgot PIN?"]) {
+            switch prompt("Enter your ConvenLock PIN", note, ["OK", "Cancel", "Forgot PIN?"], submits: true) {
             case (.alertFirstButtonReturn, let code):
                 guard let problem = check(code) else { return true }
                 note = problem
             case (.alertThirdButtonReturn, _):
                 guard ownerConfirms() else { continue }
                 remove()
-                Monitor.shared.status = "PIN removed. Set a new one in Settings"
+                Monitor.shared.status = "PIN removed. Set a new one in PIN & Settings"
                 return true
             default:
                 return false
@@ -795,6 +804,7 @@ enum CodeLock {
         NSSound.beep()
         let misses = store.integer(forKey: "codeMisses") + 1
         store.set(misses % 5, forKey: "codeMisses")
+        if misses == 3 { Monitor.shared.caught("Typed a wrong PIN 3 times to \(purpose)", always: true) }
         if misses >= 5 {
             store.set(Date().timeIntervalSince1970 + 30, forKey: "codeWait")
             return "Too many wrong PINs. Wait 30 seconds, then try again."
@@ -806,7 +816,7 @@ enum CodeLock {
         guard ask("To change the PIN"), !asking else { return }
         asking = true
         defer { asking = false }
-        var note = "Choose six numbers. ConvenLock asks for them before it opens, turns off or quits."
+        var note = "Choose six numbers. Click the eye to see them. ConvenLock asks for them before it opens, turns off or quits."
         while true {
             let (answer, code) = prompt("Choose a 6-digit PIN", note, ["Next", "Cancel"])
             guard answer == .alertFirstButtonReturn else { return }
@@ -825,6 +835,7 @@ enum CodeLock {
             store.set(hash(code), forKey: "codeHash")
             Helper.update()
             Monitor.shared.status = "PIN saved"
+            HintPanel.post(.pin)
             return
         }
     }
@@ -846,33 +857,90 @@ enum CodeLock {
         return answer.value == true
     }
 
-    private static func prompt(_ title: String, _ text: String,
-                               _ buttons: [String]) -> (NSApplication.ModalResponse, String) {
+    private static func prompt(_ title: String, _ text: String, _ buttons: [String],
+                               submits: Bool = false) -> (NSApplication.ModalResponse, String) {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = text
         buttons.forEach { alert.addButton(withTitle: $0) }
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 30))
-        field.font = .systemFont(ofSize: 20)
-        field.alignment = .center
-        let digits = DigitsOnly()
-        field.delegate = digits
-        alert.accessoryView = field
+        let box = PeekField(width: 170, height: 30, size: 20, digits: true, submits: submits)
+        alert.accessoryView = box
         alert.layout()
-        alert.window.initialFirstResponder = field
+        alert.window.initialFirstResponder = box.field
         NSApp.activate(ignoringOtherApps: true)
         let answer = alert.runModal()
-        return withExtendedLifetime(digits) { (answer, field.stringValue) }
+        return (answer, box.text)
+    }
+}
+
+// A password box that hides what you type, with an eye button to show it
+final class PeekField: NSView, NSTextFieldDelegate {
+    private let secret = NSSecureTextField()
+    private let plain = NSTextField()
+    private let eye = NSButton()
+    private let digits: Bool
+    private let submits: Bool  // continues by itself after the sixth number
+    var field: NSTextField { plain.isHidden ? secret : plain }
+    var text: String { field.stringValue }
+
+    init(width: CGFloat, height: CGFloat, size: CGFloat, digits: Bool = false, submits: Bool = false) {
+        self.digits = digits
+        self.submits = submits
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        for box in [secret, plain] {
+            box.frame = NSRect(x: 0, y: 0, width: width - 34, height: height)
+            box.font = .systemFont(ofSize: size)
+            box.alignment = digits ? .center : .natural
+            box.usesSingleLineMode = true
+            box.cell?.isScrollable = true
+            box.delegate = self
+            addSubview(box)
+        }
+        plain.isHidden = true
+        plain.isAutomaticTextCompletionEnabled = false
+        eye.frame = NSRect(x: width - 30, y: 0, width: 30, height: height)
+        eye.isBordered = false
+        eye.imagePosition = .imageOnly
+        eye.refusesFirstResponder = true
+        eye.target = self
+        eye.action = #selector(peek)
+        addSubview(eye)
+        drawEye()
     }
 
-    // Accepts numbers only, and continues by itself after the sixth
-    private final class DigitsOnly: NSObject, NSTextFieldDelegate {
-        func controlTextDidChange(_ note: Notification) {
-            guard let field = note.object as? NSTextField else { return }
-            let digits = String(field.stringValue.filter { ("0"..."9").contains($0) }.prefix(6))
-            if digits != field.stringValue { field.stringValue = digits }
-            if digits.count == 6 { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private func drawEye() {
+        let label = plain.isHidden ? "Show" : "Hide"
+        eye.image = NSImage(systemSymbolName: plain.isHidden ? "eye" : "eye.slash", accessibilityDescription: label)
+        eye.toolTip = label
+    }
+
+    @objc private func peek() {
+        let typed = text
+        plain.isHidden.toggle()
+        secret.isHidden = !plain.isHidden
+        field.stringValue = typed
+        (plain.isHidden ? plain : secret).stringValue = ""
+        drawEye()
+        window?.makeFirstResponder(field)
+        guard let editor = field.currentEditor() as? NSTextView else { return }
+        editor.selectedRange = NSRange(location: (typed as NSString).length, length: 0)
+        if !plain.isHidden {
+            // macOS must not change what was typed
+            editor.isAutomaticQuoteSubstitutionEnabled = false
+            editor.isAutomaticDashSubstitutionEnabled = false
+            editor.isAutomaticTextReplacementEnabled = false
+            editor.isAutomaticSpellingCorrectionEnabled = false
+            editor.isContinuousSpellCheckingEnabled = false
         }
+    }
+
+    func controlTextDidChange(_ note: Notification) {
+        guard digits else { return }
+        let numbers = String(text.filter { ("0"..."9").contains($0) }.prefix(6))
+        if numbers != text { field.stringValue = numbers }
+        if submits && numbers.count == 6 { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
     }
 }
 
@@ -1014,6 +1082,10 @@ final class AppGuard: ObservableObject {
         for id in panel.urls.compactMap({ Bundle(url: $0)?.bundleIdentifier })
         where !never.contains(id) && !apps.contains(id) { apps.append(id) }
         UserDefaults.standard.set(apps, forKey: "lockedApps")
+        if !apps.isEmpty, !UserDefaults.standard.bool(forKey: "toldAppLock") {
+            UserDefaults.standard.set(true, forKey: "toldAppLock")
+            HintPanel.post(.appLock)
+        }
     }
 
     func removeApp(_ id: String) {
@@ -1077,7 +1149,9 @@ final class AppGuard: ObservableObject {
         looking = Monitor.shared.checkOwner { [weak self] yes in
             guard let self, self.attempt == current, self.target != nil else { return }
             self.looking = false
-            if yes { self.letIn() } else { self.note = "That did not match. Try again or use your PIN." }
+            if yes { return self.letIn() }
+            self.note = "That did not match. Try again or use your PIN."
+            Monitor.shared.caught("Tried to open \(Self.name(self.target?.bundleIdentifier ?? ""))", always: false)
         }
         if !looking { note = "Face unlock is not ready. Use your PIN." }
     }
@@ -1087,6 +1161,7 @@ final class AppGuard: ObservableObject {
             note = "No PIN is set. Click Cancel, then set one in ConvenLock."
             return
         }
+        CodeLock.purpose = "open \(Self.name(target?.bundleIdentifier ?? ""))"
         if let problem = CodeLock.check(code) { note = problem } else { letIn() }
     }
 
@@ -1122,6 +1197,136 @@ final class AppGuard: ObservableObject {
     }
 }
 
+// Photos of people who tried to get in. They stay in ConvenLock's own folder on this Mac.
+struct Intruder: Codable, Identifiable {
+    var id = UUID()
+    var date = Date()
+    let what: String
+    var kept = false
+    var ends: Date { date.addingTimeInterval(24 * 3600) }
+}
+
+final class Intruders: ObservableObject {
+    static let shared = Intruders()
+    @Published private(set) var list: [Intruder]
+    @Published private(set) var on = UserDefaults.standard.bool(forKey: "intruderPhotos")
+    private var pictures: [UUID: NSImage] = [:]
+    private var cleaner: Timer?
+    private let folder = URL.applicationSupportDirectory.appendingPathComponent("ConvenLock/Photos")
+
+    private init() {
+        let data = UserDefaults.standard.data(forKey: "intruders")
+        list = data.flatMap { try? JSONDecoder().decode([Intruder].self, from: $0) } ?? []
+        clean()
+    }
+
+    func set(_ value: Bool) {
+        on = value
+        UserDefaults.standard.set(value, forKey: "intruderPhotos")
+    }
+
+    private func file(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).jpg") }
+
+    func picture(_ id: UUID) -> NSImage? {
+        if let ready = pictures[id] { return ready }
+        let image = NSImage(contentsOf: file(id))
+        pictures[id] = image
+        return image
+    }
+
+    // Small enough that a photo takes about as much space as a short message
+    func add(_ image: CGImage, _ what: String) -> Bool {
+        let width = 640, height = 640 * image.height / max(image.width, 1)
+        guard let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+        canvas.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let item = Intruder(what: what)
+        let files = FileManager.default
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard let small = canvas.makeImage(),
+              let data = NSBitmapImageRep(cgImage: small).representation(using: .jpeg, properties: [.compressionFactor: 0.7]),
+              files.createFile(atPath: file(item.id).path, contents: data, attributes: [.posixPermissions: 0o600])
+        else { return false }
+        list.insert(item, at: 0)
+        // Never more than 20 that nobody saved
+        for old in list.filter({ !$0.kept }).dropFirst(20) { delete(old.id) }
+        clean()
+        return true
+    }
+
+    func keep(_ id: UUID) {
+        guard let i = list.firstIndex(where: { $0.id == id }) else { return }
+        list[i].kept = true
+        clean()
+    }
+
+    func delete(_ id: UUID) {
+        try? FileManager.default.removeItem(at: file(id))
+        pictures[id] = nil
+        list.removeAll { $0.id == id }
+        store()
+    }
+
+    func deleteAll() {
+        list.map(\.id).forEach(delete)
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private func store() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(list), forKey: "intruders")
+    }
+
+    // Deletes photos older than 24 hours, then waits for the next one to get that old
+    private func clean() {
+        for old in list where !old.kept && old.ends <= Date() { delete(old.id) }
+        store()
+        cleaner?.invalidate()
+        cleaner = nil
+        guard let next = list.filter({ !$0.kept }).map(\.ends).min() else { return }
+        let timer = Timer(fire: next.addingTimeInterval(1), interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.clean() }
+        }
+        timer.tolerance = 60
+        RunLoop.main.add(timer, forMode: .common)
+        cleaner = timer
+    }
+}
+
+// One photo on the Home tab, with what happened and when
+struct IntruderRow: View {
+    let item: Intruder
+    @State private var large = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let image = Intruders.shared.picture(item.id) {
+                Button { large = true } label: {
+                    Image(nsImage: image).resizable().scaledToFill().frame(width: 84, height: 60)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Show the photo larger")
+                .popover(isPresented: $large) {
+                    Image(nsImage: image).resizable().scaledToFit().frame(width: 460).padding(10)
+                }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.what).font(.headline).fixedSize(horizontal: false, vertical: true)
+                Text(item.date.formatted(date: .abbreviated, time: .shortened)).font(.callout).foregroundStyle(.secondary)
+                Text(item.kept ? "Saved" : "Deletes \(item.ends.formatted(.relative(presentation: .named)))")
+                    .font(.caption).foregroundStyle(item.kept ? Color.green : Color.secondary)
+            }
+            Spacer(minLength: 8)
+            VStack(spacing: 6) {
+                if !item.kept { Button("Save") { Intruders.shared.keep(item.id) }.buttonStyle(.borderedProminent) }
+                Button("Delete") { Intruders.shared.delete(item.id) }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
 final class CoverPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
@@ -1130,6 +1335,7 @@ final class CoverPanel: NSPanel {
 struct CoverView: View {
     @ObservedObject var guardian: AppGuard
     @State private var code = ""
+    @State private var seen = false
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -1143,9 +1349,20 @@ struct CoverView: View {
             } else {
                 Button("Try Face Again") { guardian.lookForOwner() }.controlSize(.large)
             }
-            SecureField("6-digit PIN", text: $code)
+            Group {
+                if seen { TextField("6-digit PIN", text: $code) } else { SecureField("6-digit PIN", text: $code) }
+            }
                 .textFieldStyle(.roundedBorder).multilineTextAlignment(.center)
                 .font(.title2).frame(width: 180).focused($typing)
+                .overlay(alignment: .trailing) {
+                    Button {
+                        seen.toggle()
+                        DispatchQueue.main.async { typing = true }
+                    } label: { Image(systemName: seen ? "eye.slash" : "eye").frame(width: 28, height: 28) }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(seen ? "Hide PIN" : "Show PIN")
+                        .offset(x: 34)
+                }
                 .onChange(of: code) {
                     let digits = String(code.filter { ("0"..."9").contains($0) }.prefix(6))
                     if digits != code { code = digits }
@@ -1290,6 +1507,7 @@ final class Monitor: ObservableObject {
             MainActor.assumeIsolated {
                 self?.isLocked = true
                 self?.lockedAt = Date()
+                self?.missedLooks = 0
                 self?.updateVoice()
                 self?.locked()
             }
@@ -1459,7 +1677,7 @@ final class Monitor: ObservableObject {
         return list
     }
 
-    private func askForCamera(_ next: @escaping @MainActor @Sendable () -> Void) {
+    func askForCamera(_ next: @escaping @MainActor @Sendable () -> Void) {
         if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined { HintPanel.post(.camera) }
         AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
             HintPanel.post(nil)
@@ -1722,6 +1940,8 @@ final class Monitor: ObservableObject {
         teaching = false
         keepVoice(false)
         clearActivity()
+        Intruders.shared.deleteAll()
+        Intruders.shared.set(false)
         status = "Saved face, gesture, voice and password erased"
     }
 
@@ -1858,8 +2078,14 @@ final class Monitor: ObservableObject {
 
     var cameraIsOn: Bool { cameraOn }
 
+    private var snapping = false      // the camera is on only to photograph someone
+    private var waiting: String?      // a photo to take when the face check ends
+    private var lastCaught = Date.distantPast
+    private var missedLooks = 0       // face checks on the lock screen that found no owner
+
     private func startCamera(wantImage: Bool, needHands: Bool, _ use: @escaping @MainActor (Seen) -> Void) {
         run += 1
+        snapping = false
         cameraOn = true
         let current = run
         camera.start(wantImage: wantImage, needHands: needHands) { [weak self] seen in
@@ -1871,6 +2097,7 @@ final class Monitor: ObservableObject {
 
     private func stopCamera() {
         run += 1
+        snapping = false
         cameraOn = false
         camera.stop()
     }
@@ -2050,14 +2277,17 @@ final class Monitor: ObservableObject {
     func savePassword() {
         let alert = NSAlert()
         alert.messageText = "Enter your Mac login password"
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-        alert.accessoryView = field
+        alert.informativeText = "Click the eye to check it before you save."
+        let box = PeekField(width: 274, height: 24, size: 13)
+        alert.accessoryView = box
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
+        alert.layout()
+        alert.window.initialFirstResponder = box.field
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return }
-        if Vault.save(field.stringValue) {
-            password = field.stringValue
+        guard alert.runModal() == .alertFirstButtonReturn, !box.text.isEmpty else { return }
+        if Vault.save(box.text) {
+            password = box.text
             status = "Password saved"
         }
     }
@@ -2145,8 +2375,14 @@ final class Monitor: ObservableObject {
             if self.streak >= (needed == 0 ? 5 : 3) { self.unlock() }
         }
         let current = run
+        let sinceLock = Date().timeIntervalSince(lockedAt)
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-            if self?.run == current { self?.stopCamera() }
+            guard let self, self.run == current else { return }
+            self.stopCamera()
+            // The first check runs by itself, while the owner walks away
+            guard sinceLock > 5, self.isLocked else { return }
+            self.missedLooks += 1
+            if self.missedLooks == 2 { self.caught("Tried to unlock your Mac", always: false) }
         }
     }
 
@@ -2155,8 +2391,9 @@ final class Monitor: ObservableObject {
         let gestures = UserDefaults.standard.array(forKey: "gesture2") as? [[[Double]]] ?? []
         let prints = UserDefaults.standard.array(forKey: "faces2") as? [[Double]] ?? []
         let needed = Self.loadHands()
-        guard !cameraOn, !prints.isEmpty, needed == 0 || !gestures.isEmpty,
+        guard !cameraOn || snapping, !prints.isEmpty, needed == 0 || !gestures.isEmpty,
               AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return false }
+        waiting = nil
         streak = 0
         seenSoFar = Look()
         final class Flag { var finished = false }
@@ -2166,6 +2403,7 @@ final class Monitor: ObservableObject {
             self.streak = self.matches(seen, gestures, prints) ? self.streak + 1 : max(0, self.streak - 1)
             guard self.streak >= (needed == 0 ? 5 : 3) else { return }
             flag.finished = true
+            self.waiting = nil
             self.stopCamera()
             done(true)
         }
@@ -2179,7 +2417,50 @@ final class Monitor: ObservableObject {
         return true
     }
 
-    func stopChecking() { stopCamera() }
+    func stopChecking() {
+        stopCamera()
+        if let waiting { caught(waiting, always: true) }
+    }
+
+    // Takes one photo of someone who tried to get in. A photo with the owner's face is not kept.
+    func caught(_ what: String, always: Bool) {
+        guard Intruders.shared.on, Date().timeIntervalSince(lastCaught) > 60,
+              AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return waiting = nil }
+        if cameraOn {  // the face check is using the camera, so take it right after
+            if !snapping { waiting = what }
+            return
+        }
+        let title = waiting ?? what
+        let keepAnyway = always || waiting != nil
+        waiting = nil
+        let prints = UserDefaults.standard.array(forKey: "faces2") as? [[Double]] ?? []
+        final class Shot { var frames = 0; var image: CGImage? }
+        let shot = Shot()
+        startCamera(wantImage: true, needHands: false) { [weak self] seen in
+            guard let self else { return }
+            shot.frames += 1
+            shot.image = seen.image ?? shot.image
+            guard shot.frames >= 5, !seen.faces.isEmpty else { return }  // the first pictures are dark
+            self.stopCamera()
+            let owner = seen.faces.contains { face in
+                prints.contains { VoiceCheck.similarity($0, face.print) >= 0.55 }
+            }
+            if !owner { self.keepPhoto(shot.image, title) }
+        }
+        snapping = true
+        let current = run
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.run == current else { return }
+            self.stopCamera()
+            if keepAnyway { self.keepPhoto(shot.image, title) }
+        }
+    }
+
+    private func keepPhoto(_ image: CGImage?, _ what: String) {
+        guard let image, Intruders.shared.add(image, what) else { return }
+        lastCaught = Date()
+        log(false, what, "See the photo on the Home tab. It is deleted after 24 hours unless you save it")
+    }
 
     private func matches(_ seen: Seen, _ gestures: [[[Double]]], _ prints: [[Double]]) -> Bool {
         seenSoFar.frames += 1
@@ -2540,6 +2821,7 @@ struct TeachVoiceView: View {
 nonisolated enum Hint: Sendable {
     case keychain, camera, microphone, speech, accessibility  // while macOS asks
     case speak         // after the shortcut
+    case appLock, pin, info
     case login, ready                                          // things worth knowing
 
     var title: String {
@@ -2552,6 +2834,9 @@ nonisolated enum Hint: Sendable {
         case .login: return "Launch at login is off"
         case .ready: return "Voice lock is on"
         case .speak: return "Listening\u{2026} Say your lock phrase"
+        case .appLock: return "Your app is locked"
+        case .pin: return "Your PIN is on"
+        case .info: return "Not sure what something does?"
         }
     }
 
@@ -2560,6 +2845,9 @@ nonisolated enum Hint: Sendable {
         case .login: return "exclamationmark.triangle.fill"
         case .ready: return "lightbulb.fill"
         case .speak: return "mic.fill"
+        case .appLock: return "lock.fill"
+        case .pin: return "number"
+        case .info: return "questionmark"
         default: return "hand.point.up.left.fill"
         }
     }
@@ -2575,6 +2863,11 @@ nonisolated enum Hint: Sendable {
                                      "Already on? Select ConvenLock, click **\u{2212}**, then add it again with **+**."]
         case .login: return ["In ConvenLock, turn on **Launch at login**. Without it, nothing works after a restart.",
                              "After a restart, type your Mac password once. After that, your face and voice work by themselves."]
+        case .appLock: return ["It opens with your face and gesture, or your PIN.",
+                               "If someone force quits ConvenLock to get in, your Mac locks."]
+        case .pin: return ["It is asked before anyone can open, turn off or quit ConvenLock.",
+                           "Forgot it? Reset it with **Touch ID** or your **Mac password**."]
+        case .info: return ["Click **How it works** next to any feature. It says what the feature does, and what happens if someone tries to get around it."]
         case .speak: return ["It turns off when your Mac locks. Press the shortcut again to cancel."]
         case .ready: return ["Say your phrase, with a short pause before and after it.",
                              "Talk normally, near your Mac. Music, TV or other people talking can hide your voice.",
@@ -2633,26 +2926,32 @@ struct PhraseAdvice: View {
 
 struct HintView: View {
     let hint: Hint
+    @State private var shown = false
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: hint.icon).foregroundStyle(Color.accentColor)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(hint.title).font(.callout.bold())
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: hint.icon).font(.title2).foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(Color.accentColor, in: Circle())
+                .symbolEffect(.bounce, value: shown)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(hint.title).font(.headline)
                 ForEach(hint.steps.indices, id: \.self) { i in
                     Text(LocalizedStringKey((hint.steps.count > 1 ? "\(i + 1). " : "") + hint.steps[i]))
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 0)
-            Button { HintPanel.close() } label: { Image(systemName: "xmark").font(.caption) }
+            Button { HintPanel.close() } label: { Image(systemName: "xmark").font(.callout.bold()) }
                 .buttonStyle(.plain).foregroundStyle(.secondary)
                 .accessibilityLabel("Close hint")
         }
-        .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.15)))
-        .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
+        .padding(16)
+        .background(Color.accentColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 14))
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.accentColor, lineWidth: 1.5))
+        .shadow(color: .black.opacity(0.45), radius: 14, y: 5)
+        .onAppear { shown = true }
     }
 }
 
@@ -2766,7 +3065,7 @@ struct GuideView: View {
                 point("faceid", "To unlock", m.handsWanted == 0 ? "Press any key and look at the camera."
                       : "Look at the camera and hold the same gesture you saved.")
                 point("menubar.rectangle", "Lock icon", "Find it at the top right of your screen to open, turn off or quit ConvenLock.")
-                point("square.grid.2x2", "Lock apps too", "Open the Apps tab to lock apps, and Settings to protect ConvenLock with a PIN.")
+                point("square.grid.2x2", "Lock apps too", "Open the App Lock tab to choose apps, and PIN & Settings to set a PIN.")
                 point("clock.arrow.circlepath", "If it doesn't unlock", "Use your password or Touch ID, then look under Recent activity to see why.")
             }
             Toggle("Start ConvenLock every time I log in", isOn: Binding(
@@ -2836,15 +3135,91 @@ struct GuideView: View {
     }
 }
 
+// What each feature does, shown when someone clicks its info button
+enum About {
+    case face, voice, apps, pin, photo, listen, login
+
+    var title: String {
+        switch self {
+        case .face: return "Face Unlock"
+        case .voice: return "Voice Lock"
+        case .apps: return "App Lock"
+        case .pin: return "PIN and force-quit protection"
+        case .photo: return "Intruder Photo"
+        case .listen: return "When it listens"
+        case .login: return "Launch at login"
+        }
+    }
+
+    var lines: [String] {
+        switch self {
+        case .face: return ["Opens your Mac when it sees your face, and your hand gesture if you chose one.",
+                            "The camera turns on only when your Mac is locked and you come back.",
+                            "**Safer with a gesture:** a photo may fool face only.",
+                            "**If it doesn't see you:** Touch ID and your Mac password always work. After a restart, macOS asks for your password once."]
+        case .voice: return ["Locks your Mac when you say your phrase. Pause, say only the phrase, then pause.",
+                             "**If someone else says it:** a voice can only lock your Mac, never open it.",
+                             "**Private:** sound is checked on this Mac and never saved."]
+        case .apps: return ["A locked app opens only with your face and gesture, or your PIN.",
+                            "**It locks again** when you quit it, leave it for 5 minutes, or unlock your Mac without your face.",
+                            "**If someone force quits ConvenLock** to get in, your Mac locks.",
+                            "**Web apps:** the same website in a normal browser tab is not locked. Notifications can still show."]
+        case .pin: return ["Six numbers, asked before anyone can open, turn off or quit ConvenLock.",
+                           "**Forgot it?** Reset it with Touch ID or your Mac password.",
+                           "**If someone force quits ConvenLock,** your Mac locks and ConvenLock starts again. After three times in ten minutes it stays closed and tells you.",
+                           "It keeps friends and family out. A Mac expert may still find a way around it."]
+        case .photo: return ["Takes a photo when someone types a wrong PIN 3 times, or fails the face check on a locked app or, twice, on your locked Mac.",
+                             "**You see** what they tried, with the date and time, on the Home tab.",
+                             "**Photos delete themselves** after 24 hours, unless you click Save.",
+                             "**Private:** photos stay on this Mac. If it sees your own face, it keeps no photo."]
+        case .listen: return ["**All the time:** just say your phrase. It checks that the voice is yours. Estimated at about \(Estimate.text(Estimate.total(true))) of a full battery in 10 hours, or 1% to 5%.",
+                              "**After the shortcut:** the microphone stays off until you press it. The right words are enough, from any voice. Estimated at about \(Estimate.text(Estimate.total(false)))."]
+        case .login: return ["Keep this on, or nothing is protected after a restart.",
+                             "After a restart, type your Mac password once. Then your face and voice work by themselves."]
+        }
+    }
+}
+
+struct InfoButton: View {
+    let about: About
+    @State private var open = false
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            Label("How it works", systemImage: "info.circle")
+                .font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                .fixedSize()
+        }
+            .buttonStyle(.plain)
+            .accessibilityLabel("About \(about.title)")
+            .popover(isPresented: $open, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(about.title).font(.headline)
+                    ForEach(about.lines, id: \.self) { line in
+                        Text(LocalizedStringKey(line)).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(16)
+                .frame(width: 320, alignment: .leading)
+            }
+    }
+}
+
 struct MainView: View {
     @ObservedObject var m: Monitor
     @ObservedObject private var guardian = AppGuard.shared
+    @ObservedObject private var intruders = Intruders.shared
     @ObservedObject private var hints = HintPanel.shared
     @ObservedObject private var updates = Updates.shared
     @State private var phrase = Monitor.shared.phrase
     @State private var tab = Tab.home
     @Namespace private var tabSpace
     @State private var showTerms = false
+    @State private var showUsage = false
+    @State private var showTour = false
+    @State private var showMaker = false
     @State private var confirmErase = false
     @State private var confirmLogin = false
     @State private var showAll = false
@@ -2855,7 +3230,7 @@ struct MainView: View {
         Group {
             if m.guiding { GuideView(m: m).id(m.guiding) } else { main(checked) }
         }
-        .frame(width: 460, height: 760)
+        .frame(width: 520, height: 760)
         .overlay(alignment: .bottom) {
             if let hint = hints.hint {
                 HintView(hint: hint)
@@ -2864,7 +3239,7 @@ struct MainView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.easeOut(duration: 0.2), value: hints.hint)
+        .animation(.spring(duration: 0.4, bounce: 0.3), value: hints.hint)
         .onReceive(clock) { time in
             if NSApp.isActive { checked = time }
         }
@@ -2872,6 +3247,8 @@ struct MainView: View {
             checked = Date()
         }
         .sheet(isPresented: $showTerms) { TermsView() }
+        .sheet(isPresented: $showUsage) { usageDetails }
+        .sheet(isPresented: $showTour, onDismiss: pointOutInfo) { TourView() }
         .sheet(isPresented: Binding(get: { m.teaching }, set: { if !$0 { m.closeTeaching() } })) {
             TeachVoiceView(m: m)
         }
@@ -2885,20 +3262,29 @@ struct MainView: View {
             Button("Erase", role: .destructive) { m.eraseEverything() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes your saved face, gesture, voice, password and activity from this Mac.")
+            Text("This removes your saved face, gesture, voice, password, photos and activity from this Mac.")
         }
     }
 
     enum Tab: String, CaseIterable {
-        case home = "Home", mac = "Face & Voice", apps = "Apps", usage = "Usage", settings = "Settings"
+        case home = "Home", mac = "Lock & Unlock", apps = "App Lock", settings = "PIN & Settings"
 
         var icon: String {
             switch self {
             case .home: return "house"
             case .mac: return "faceid"
             case .apps: return "square.grid.2x2"
-            case .usage: return "gauge.medium"
             case .settings: return "gearshape"
+            }
+        }
+
+        // One plain sentence at the top of each tab
+        var purpose: String {
+            switch self {
+            case .home: return ""
+            case .mac: return "Say your phrase to lock this Mac. Show your face to open it."
+            case .apps: return "Choose apps that only you can open."
+            case .settings: return "Stop other people from turning ConvenLock off."
             }
         }
     }
@@ -2911,12 +3297,12 @@ struct MainView: View {
                     withAnimation(.snappy(duration: 0.25)) { tab = item }
                 } label: {
                     VStack(spacing: 4) {
-                        Image(systemName: item.icon).font(.system(size: 17)).frame(height: 20)
-                        Text(item.rawValue).font(.caption).lineLimit(1)
+                        Image(systemName: item.icon).font(.system(size: 22)).frame(height: 26)
+                        Text(item.rawValue).font(.callout.weight(.medium)).lineLimit(1)
                     }
                     .foregroundStyle(tab == item ? Color.accentColor : Color.secondary)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 10)
                     .background {
                         if tab == item {
                             RoundedRectangle(cornerRadius: 9).fill(Color.accentColor.opacity(0.15))
@@ -2936,6 +3322,10 @@ struct MainView: View {
     private func main(_ time: Date) -> some View {
         VStack(spacing: 0) {
             tabBar
+            if tab != .home {
+                Text(tab.purpose).font(.title3.weight(.medium)).multilineTextAlignment(.center)
+                    .padding(.horizontal, 20).padding(.top, 14)
+            }
             Form {
                 switch tab {
                 case .home:
@@ -2947,17 +3337,19 @@ struct MainView: View {
                             }
                         }
                     }
-                    startHere
+                    if !intruders.list.isEmpty {
+                        Section("Someone tried to get in") {
+                            ForEach(intruders.list) { IntruderRow(item: $0) }
+                        }
+                    }
+                    protections
                     missing(time)
-                    more
                     recent
                 case .mac:
                     faceUnlock
                     voiceLock
                 case .apps:
                     appLock
-                case .usage:
-                    usage(time)
                 case .settings:
                     security
                     options
@@ -2970,7 +3362,19 @@ struct MainView: View {
             footer
         }
         .onChange(of: m.phrase) { phrase = m.phrase }
-        .onAppear { phrase = m.phrase }
+        .onAppear {
+            phrase = m.phrase
+            // The tour opens by itself once
+            guard !UserDefaults.standard.bool(forKey: "toured") else { return }
+            UserDefaults.standard.set(true, forKey: "toured")
+            showTour = true
+        }
+    }
+
+    private func pointOutInfo() {
+        guard hints.hint == nil, !UserDefaults.standard.bool(forKey: "toldInfo") else { return }
+        UserDefaults.standard.set(true, forKey: "toldInfo")
+        HintPanel.post(.info)
     }
 
     // Part of the list, so it scrolls away with everything else
@@ -2981,6 +3385,8 @@ struct MainView: View {
                     .font(.system(size: 38, weight: .light))
                 Text("ConvenLock").font(.title2.bold())
                 Text(m.status).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button { showTour = true } label: { Label("See what it can do", systemImage: "play.circle") }
+                    .controlSize(.large).padding(.top, 4)
             }
             .frame(maxWidth: .infinity)
             .listRowBackground(Color.clear)
@@ -3006,67 +3412,78 @@ struct MainView: View {
         }
     }
 
-    // The two main things, in the order to set them up
-    private var startHere: some View {
-        Section("Start here") {
-            step(1, "Unlock with your face", m.hasFace,
-                 !m.hasFace ? "Save your face once. Then your Mac opens when it sees you."
-                 : m.handsWanted == 0 ? "Press any key and look at the camera."
-                 : "Look at the camera and hold your saved gesture.",
-                 m.hasFace ? "Change…" : "Set Up…") { m.openRecorder() }
-            step(2, "Lock with your voice", !m.voiceSamples.isEmpty,
-                 m.voiceSamples.isEmpty ? "Teach it your phrase once. Then say it to lock your Mac." : m.howToLock,
-                 m.voiceSamples.isEmpty ? "Teach…" : "Change…") {
+    // Everything it protects, side by side. The info buttons hold the details.
+    private var protections: some View {
+        Section("What protects your Mac") {
+            row("faceid", "Face Unlock", .face, m.hasFace,
+                m.hasFace ? "Your face opens this Mac" : "Open your Mac with your face",
+                m.hasFace ? "Change…" : "Set Up…") { m.openRecorder() }
+            row("waveform", "Voice Lock", .voice, m.voice && !m.voiceSamples.isEmpty,
+                m.voiceSamples.isEmpty ? "Lock your Mac with a phrase"
+                : m.alwaysListen ? "Say \u{201C}\(m.phrase)\u{201D}" : "Press \(m.shortcutName), then speak",
+                m.voiceSamples.isEmpty ? "Teach…" : "Options") {
                 if m.voiceSamples.isEmpty { m.teachVoice() } else { withAnimation { tab = .mac } }
             }
+            row("square.grid.2x2", "App Lock", .apps, !guardian.apps.isEmpty,
+                guardian.apps.isEmpty ? "Lock apps, such as Photos"
+                : guardian.apps.count == 1 ? "1 app is locked" : "\(guardian.apps.count) apps are locked",
+                guardian.apps.isEmpty ? "Choose…" : "Options") { withAnimation { tab = .apps } }
+            row("number", "PIN", .pin, CodeLock.isSet,
+                CodeLock.isSet ? "Guards ConvenLock itself" : "Stop others from turning this off",
+                CodeLock.isSet ? "Options" : "Set…") {
+                if CodeLock.isSet { withAnimation { tab = .settings } } else { CodeLock.choose() }
+            }
+            row("camera", "Intruder Photo", .photo, intruders.on,
+                intruders.on ? "Takes a photo of wrong tries" : "See who tried to get in",
+                intruders.on ? "Turn Off" : "Turn On") { setPhotos(!intruders.on) }
         }
     }
 
-    private func step(_ number: Int, _ title: String, _ done: Bool, _ detail: String,
-                      _ button: String, _ act: @escaping () -> Void) -> some View {
+    private func setPhotos(_ on: Bool) {
+        if on { m.askForCamera { Intruders.shared.set(true) } }
+        else if CodeLock.ask("To turn off Intruder Photo") { Intruders.shared.set(false) }
+    }
+
+    private func row(_ icon: String, _ title: String, _ about: About, _ on: Bool, _ detail: String,
+                     _ button: String, _ act: @escaping () -> Void) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: done ? "checkmark.circle.fill" : "\(number).circle.fill")
-                .font(.title2).foregroundStyle(done ? Color.green : Color.accentColor)
+            Image(systemName: icon).font(.title2).frame(width: 30)
+                .foregroundStyle(on ? Color.green : Color.secondary)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline)
-                Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Text(title).font(.headline)
+                    InfoButton(about: about)
+                }
+                Text(detail).font(.callout).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 8)
-            if done { Button(button, action: act) } else { Button(button, action: act).buttonStyle(.borderedProminent) }
+            if on { Button(button, action: act) } else { Button(button, action: act).buttonStyle(.borderedProminent) }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 5)
     }
 
-    // Extras, for after the first two work
-    private var more: some View {
-        Section("You can also") {
-            LabeledContent {
-                Button(guardian.apps.isEmpty ? "Choose…" : "Show") { withAnimation { tab = .apps } }
-            } label: {
-                Label(guardian.apps.isEmpty ? "Lock apps, such as Photos"
-                      : guardian.apps.count == 1 ? "1 app is locked" : "\(guardian.apps.count) apps are locked",
-                      systemImage: "square.grid.2x2")
-            }
-            LabeledContent {
-                Button(CodeLock.isSet ? "Show" : "Set…") {
-                    if CodeLock.isSet { withAnimation { tab = .settings } } else { CodeLock.choose() }
-                }
-            } label: {
-                Label(CodeLock.isSet ? "PIN is on" : "Protect ConvenLock with a PIN", systemImage: "number")
-            }
+    private func header(_ title: String, _ about: About) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+            InfoButton(about: about)
         }
     }
 
-    private func usage(_ time: Date) -> some View {
+    private var usageDetails: some View {
+        VStack(spacing: 0) {
+            Text("Usage Details").font(.title2.bold()).padding(.top, 20)
+            Form { usage }.formStyle(.grouped)
+            HStack {
+                Spacer()
+                Button("Done") { showUsage = false }.keyboardShortcut(.defaultAction)
+            }
+            .padding(16)
+        }
+        .frame(width: 420, height: 540)
+    }
+
+    private var usage: some View {
         Group {
-            Section("On right now") {
-                using("Camera", "camera", m.cameraIsOn, m.cameraIsOn ? "On" : "Off until it is needed")
-                using("Microphone", "mic", m.voiceState == "Listening", m.voiceState)
-                using("App Lock", "square.grid.2x2", !guardian.apps.isEmpty,
-                      guardian.apps.isEmpty ? "No locked apps" : guardian.apps.map(AppGuard.name).joined(separator: ", "))
-                using("PIN", "number", CodeLock.isSet, CodeLock.isSet ? "On" : "Off")
-                using("Force-quit helper", "shield", CodeLock.isSet, CodeLock.isSet ? "Waiting" : "Off without a PIN")
-            }
             Section("Estimated battery use in 10 hours") {
                 LabeledContent("Total with your settings") {
                     Text("about \(Estimate.text(Estimate.total(m.alwaysListen && m.voice)))").bold()
@@ -3089,24 +3506,18 @@ struct MainView: View {
             if m.alwaysListen && m.voice {
                 Section("Use less") {
                     LabeledContent("With the shortcut, about \(Estimate.text(Estimate.total(false))) in total") {
-                        Button("Change…") { withAnimation { tab = .mac } }
+                        Button("Change…") {
+                            showUsage = false
+                            withAnimation { tab = .mac }
+                        }
                     }
                 }
             }
         }
     }
 
-    private func using(_ name: String, _ icon: String, _ on: Bool, _ detail: String) -> some View {
-        LabeledContent {
-            HStack(spacing: 6) {
-                Text(detail).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
-                Circle().fill(on ? Color.green : Color.secondary.opacity(0.4)).frame(width: 8, height: 8)
-            }
-        } label: { Label(name, systemImage: icon) }
-    }
-
     private var faceUnlock: some View {
-        Section("Face unlock") {
+        Section {
             LabeledContent("Unlocks with") {
                 Text(!m.hasFace ? "Not set up" : m.handsWanted == 0 ? "Face only"
                      : m.handsWanted == 1 ? "Face and one hand" : "Face and two hands")
@@ -3123,7 +3534,7 @@ struct MainView: View {
                 Button(m.hasPassword ? "Change…" : "Save…") { m.savePassword() }
             }
             tip("If you change your Mac password, save the new one here too.")
-        }
+        } header: { header("Face unlock", .face) }
     }
 
     private func savePhrase() {
@@ -3152,7 +3563,7 @@ struct MainView: View {
     }
 
     private var voiceLock: some View {
-        Section("Voice lock") {
+        Section {
             LabeledContent("Lock phrase") {
                 // Left aligned in a visible box, so spaces show as you type them
                 TextField("Lock phrase", text: $phrase, prompt: Text("please lock the mac"))
@@ -3172,12 +3583,10 @@ struct MainView: View {
             Toggle("Lock when I say the phrase", isOn: Binding(
                 get: { m.voice && !m.voiceSamples.isEmpty }, set: { m.setVoice($0) }))
             if m.voice && !m.voiceSamples.isEmpty {
-                Picker("Listen", selection: Binding(
-                    get: { m.alwaysListen },
-                    set: { m.setAlwaysListen($0) })) {
+                Picker(selection: Binding(get: { m.alwaysListen }, set: { m.setAlwaysListen($0) })) {
                     Text("All the time").tag(true)
                     Text("After I press the shortcut").tag(false)
-                }
+                } label: { header("Listen", .listen) }
                 if m.alwaysListen {
                     Toggle("Pause voice lock on battery", isOn: Binding(
                         get: { m.pauseOnBattery }, set: { m.setPauseOnBattery($0) }))
@@ -3186,14 +3595,6 @@ struct MainView: View {
                         get: { m.shortcut }, set: { m.setShortcut($0) })) {
                         ForEach(Shortcut.choices, id: \.key) { Text($0.name).tag($0.key) }
                     }
-                }
-                tip(m.howToLock)
-                if m.alwaysListen {
-                    Label("Estimated at about \(Estimate.text(Estimate.total(true))) of a full battery in 10 hours, or 1% to 5%. With the shortcut it is about \(Estimate.text(Estimate.total(false))).",
-                          systemImage: "info.circle")
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                } else {
-                    tip("After the shortcut, the right words are enough, from any voice.")
                 }
                 LabeledContent("Microphone", value: m.voiceState)
                 LabeledContent("Last heard") {
@@ -3204,11 +3605,11 @@ struct MainView: View {
                     Text(m.lastSound).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
                 }
             }
-        }
+        } header: { header("Voice lock", .voice) }
     }
 
     private var appLock: some View {
-        Section("App Lock") {
+        Section {
             ForEach(guardian.apps, id: \.self) { id in
                 LabeledContent {
                     Button("Remove") { guardian.removeApp(id) }
@@ -3225,14 +3626,11 @@ struct MainView: View {
                     Button("Add Web App…") { guardian.addApps(from: AppGuard.webApps) }
                 }
             }
-            tip("Opens with the same face and gesture as your Mac, or your PIN. The camera turns on only when you open a locked app.")
-            tip("A web app is a website saved as an app from Safari, Chrome or Brave. The same website in a normal browser tab stays open to everyone.")
-            tip("An app locks again when you quit it, leave it for 5 minutes, or unlock your Mac without your face. Its notifications can still show.")
-        }
+        } header: { header("App Lock", .apps) }
     }
 
     private var security: some View {
-        Section("Security") {
+        Section {
             LabeledContent("6-digit PIN") {
                 Text(CodeLock.isSet ? "On" : "Off").foregroundStyle(.secondary)
                 Button(CodeLock.isSet ? "Change…" : "Set…") { CodeLock.choose() }
@@ -3240,19 +3638,18 @@ struct MainView: View {
                     Button("Turn Off…") { if CodeLock.ask("To turn off the PIN") { CodeLock.remove() } }
                 }
             }
-            tip("Asked before anyone can open this window, turn ConvenLock off or quit it. If you forget it, reset it with Touch ID or your Mac password.")
-            tip("If someone force quits ConvenLock while a PIN is set, your Mac locks and ConvenLock starts again. This keeps friends and family out, but it is not strong security.")
-        }
+        } header: { header("PIN", .pin) }
     }
 
     private var options: some View {
-        Section("Options") {
+        Section("App settings") {
             Toggle("Enable ConvenLock", isOn: Binding(
                 get: { m.enabled }, set: { m.setEnabled($0) }))
             if !m.enabled { warning("Face unlock and voice lock do not work while this is off.") }
-            Toggle("Launch at login", isOn: Binding(
-                get: { m.atLogin }, set: { if $0 { m.setLogin(true) } else { confirmLogin = true } }))
-            tip("Keep this on. After a restart, type your Mac password once. After that, your face and voice work by themselves.")
+            Toggle(isOn: Binding(
+                get: { m.atLogin }, set: { if $0 { m.setLogin(true) } else { confirmLogin = true } })) {
+                header("Launch at login", .login)
+            }
             LabeledContent("Lock this Mac") {
                 Button("Lock Now") { m.lockMac() }
             }
@@ -3260,6 +3657,9 @@ struct MainView: View {
                 get: { updates.on }, set: { updates.set($0) }))
             LabeledContent("Version \(Updates.current)") {
                 Button("Check Now") { updates.check(asked: true) }
+            }
+            LabeledContent("What it can do") {
+                Button("Show…") { showTour = true }
             }
             LabeledContent("Setup guide") {
                 Button("Show…") { m.guiding = true }
@@ -3304,22 +3704,145 @@ struct MainView: View {
 
     private var footer: some View {
         ZStack {
-            VStack(spacing: 0) {
-                Text("Made by").font(.caption).foregroundStyle(.secondary)
-                Text("Manav Swarnkar").font(.title3.bold()).foregroundStyle(Color.accentColor)
+            Button { showMaker.toggle() } label: {
+                VStack(spacing: 0) {
+                    Text("Made by").font(.caption).foregroundStyle(.secondary)
+                    Signature(size: 20)
+                }
+                .contentShape(Rectangle())
             }
-            .accessibilityElement(children: .combine)
+            .buttonStyle(.plain)
+            .help("Why I made this")
+            .accessibilityLabel("Made by Manav Swarnkar. Open a note from him")
+            .popover(isPresented: $showMaker, arrowEdge: .top) { MakerNote() }
             HStack {
-                Button { showTerms = true } label: { Image(systemName: "questionmark") }
-                    .buttonBorderShape(.circle)
+                Button("T&C") { showTerms = true }
+                    .controlSize(.small)
                     .help("Terms and conditions")
                     .accessibilityLabel("Terms and conditions")
+                Button("Usage Details") { showUsage = true }
+                    .controlSize(.small)
+                    .help("How much battery ConvenLock uses")
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+    }
+}
+
+// The whole app in seven short pages
+struct TourView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var page = 0
+
+    private let pages: [(icon: String, title: String, text: String, more: String)] = [
+        ("waveform", "Say it. Your Mac locks.",
+         "Walking away? Say your secret phrase, and your Mac locks.",
+         "Other voices can't open your Mac. A voice can only lock it."),
+        ("faceid", "Look at it. Your Mac opens.",
+         "Come back and look at the camera. It knows your face.",
+         "Add a hand sign to make it safer. A photo has no hand sign."),
+        ("square.grid.2x2", "Lock your apps too.",
+         "Choose an app, such as Photos. Only your face or your PIN opens it.",
+         "Now you can let someone use your Mac, and your locked apps stay closed."),
+        ("number", "Set a secret PIN.",
+         "Six numbers that only you know. Without them, nobody can turn ConvenLock off or quit it.",
+         "Forgot it? Reset it with Touch ID or your Mac password."),
+        ("shield", "Someone tries to cheat?",
+         "If someone force quits ConvenLock, your Mac locks and ConvenLock starts again.",
+         "This works when you have set a PIN."),
+        ("camera", "See who tried.",
+         "Turn on Intruder Photo. If someone tries to get in, it takes their photo and tells you what they tried.",
+         "The photo deletes itself after 24 hours, unless you save it."),
+        ("key", "You can always get in.",
+         "If your face or voice doesn't work, use Touch ID or your Mac password.",
+         "ConvenLock keeps friends and family out. It is not made to stop an expert.")
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 16) {
+                Image(systemName: pages[page].icon)
+                    .font(.system(size: 54, weight: .light)).foregroundStyle(Color.accentColor)
+                    .frame(width: 120, height: 120)
+                    .background(Color.accentColor.opacity(0.12), in: Circle())
+                Text(pages[page].title).font(.title.bold())
+                Text(pages[page].text).font(.title3)
+                Text(pages[page].more).font(.callout).foregroundStyle(.secondary)
+            }
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 30)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .id(page)
+            .transition(.opacity)
+
+            HStack(spacing: 7) {
+                ForEach(pages.indices, id: \.self) { i in
+                    Circle().fill(i == page ? Color.accentColor : Color.secondary.opacity(0.3)).frame(width: 7, height: 7)
+                }
+            }
+            .accessibilityElement()
+            .accessibilityLabel("Page \(page + 1) of \(pages.count)")
+
+            HStack {
+                if page > 0 {
+                    Button("Back") { withAnimation { page -= 1 } }
+                } else {
+                    Button("Skip") { dismiss() }
+                }
+                Spacer()
+                Button(page == pages.count - 1 ? "Done" : "Next") {
+                    if page == pages.count - 1 { dismiss() } else { withAnimation { page += 1 } }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+            .controlSize(.large)
+            .padding(18)
+        }
+        .frame(width: 440, height: 460)
+    }
+}
+
+// Manav's name, in simple handwriting
+struct Signature: View {
+    let size: CGFloat
+
+    var body: some View {
+        Text("Manav Swarnkar")
+            .font(.custom("BradleyHandITCTT-Bold", size: size))
+            .foregroundStyle(Color.accentColor)
+            .lineLimit(1).fixedSize()
+            .padding(.horizontal, 4)
+    }
+}
+
+// A short note from the maker. The signature writes itself.
+struct MakerNote: View {
+    @Environment(\.accessibilityReduceMotion) private var still
+    @State private var signed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Why I made this").font(.title2.bold())
+            Text("Macs don't have Face ID. I really wanted it on mine, so I just made it myself.")
+            Text("Now I say my phrase and it locks. I come back, show my face, and it's open. No typing the password again and again.")
+            Text("I liked it a lot, so I'm giving it to everyone, for free. Try it once, you'll get it.")
+            Signature(size: 28)
+                .mask(alignment: .leading) {
+                    Rectangle().scaleEffect(x: signed ? 1 : 0, anchor: .leading)
+                }
+                .padding(.top, 4)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(20)
+        .frame(width: 320, alignment: .leading)
+        .onAppear {
+            withAnimation(still ? nil : .easeInOut(duration: 1.4).delay(0.3)) { signed = true }
+        }
     }
 }
 
@@ -3331,8 +3854,8 @@ struct TermsView: View {
         ("What it does", "ConvenLock locks your Mac when it hears your phrase, and unlocks it when it sees your face, with or without a hand gesture, as you choose. To unlock, it types the Mac password you saved."),
         ("Convenience, not strong security", "Face, gesture and voice checks can make mistakes. A photo, a video, a recording or a person who looks or sounds like you may fool them. Using your face alone is the weakest choice. Do not rely on ConvenLock to protect sensitive information. Keep your password and Touch ID as a backup."),
         ("Your responsibility", "Use ConvenLock only on a Mac you own or are allowed to manage, and record only your own face and voice, or those of someone who has agreed. Check your employer's or school's rules before using it on their Mac."),
-        ("Your data", "Everything stays on this Mac. Your password is kept in the macOS Keychain. Your face, gesture and voice are stored as numbers in the app's settings, and the activity list keeps the last 30 events. ConvenLock sends nothing to its developer. Once a day it asks GitHub for the newest version number, which you can turn off in Settings. If you set a 6-digit PIN, only a scrambled form of it is saved. You can delete it all with Erase in the app."),
-        ("Camera and microphone", "The camera runs while you record, for short periods while the Mac is locked, and when you open an app that you chose to lock. The microphone runs while you teach your phrase, and while voice lock is on, the Mac is unlocked and its screen is awake. Only sounds that match your voice are turned into words, on this Mac. If you choose the shortcut instead, the microphone runs only from the shortcut until the Mac locks or you press it again, and what is said in that time is turned into words, whoever says it. Recordings are not saved."),
+        ("Your data", "Everything stays on this Mac. Your password is kept in the macOS Keychain. Your face, gesture and voice are stored as numbers in the app's settings, and the activity list keeps the last 30 events. ConvenLock sends nothing to its developer. Once a day it asks GitHub for the newest version number, which you can turn off in PIN & Settings. If you set a 6-digit PIN, only a scrambled form of it is saved. You can delete it all with Erase in the app."),
+        ("Camera and microphone", "The camera runs while you record, for short periods while the Mac is locked, and when you open an app that you chose to lock. The microphone runs while you teach your phrase, and while voice lock is on, the Mac is unlocked and its screen is awake. Only sounds that match your voice are turned into words, on this Mac. If you choose the shortcut instead, the microphone runs only from the shortcut until the Mac locks or you press it again, and what is said in that time is turned into words, whoever says it. Recordings are not saved. If you turn on Intruder Photo, the camera also takes a photo after wrong tries to get in. Photos stay on this Mac and are deleted after 24 hours, unless you save them. Tell people who share your Mac, and check your local rules about taking photos of others."),
         ("After a restart", "macOS always asks for your password after a restart, shutdown or logout. ConvenLock works only after you have logged in."),
         ("No warranty", "ConvenLock is provided as is, without any warranty. As far as the law allows, the developer is not liable for lost data, lost access, unauthorized access or any other damage that comes from using it."),
         ("Other people's work", "Face recognition uses FaceNet from facenet-pytorch (MIT License), trained on VGGFace2. Voice recognition uses the WeSpeaker ResNet34-LM model, trained on VoxCeleb, under CC BY 4.0, converted to Core ML."),
@@ -3374,6 +3897,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !openedFromInstaller() else { return }
         ejectInstaller()
         AppGuard.shared.start()
+        _ = Intruders.shared  // deletes old photos
         Updates.shared.start()
         Helper.update()
         NSApp.setActivationPolicy(.regular)  // the Dock shows a dot for as long as the app runs
@@ -3431,7 +3955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func showWindow() {
         guard window?.isVisible == true || CodeLock.ask("To open ConvenLock") else { return }
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 760),
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 760),
                              styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             w.isReleasedWhenClosed = false
             w.title = "ConvenLock"

@@ -20,9 +20,10 @@ Made by **Manav Swarnkar**
 - **Face unlock:** use your face only, or add a gesture with one or two hands.
 - **Private:** your face, voice and password stay on your Mac.
 - **Light on battery:** it checks only loudness until someone speaks, and stops when your Mac is locked or its screen is off. For the least battery use, choose the shortcut instead.
-- **Usage tab:** see what is on right now and an estimate of the battery it uses.
+- **Usage Details:** an estimate of the battery it uses. The button is at the bottom of the window.
 - **App Lock:** choose apps that open only with your face and gesture, or your PIN. The camera turns on only when you open one.
 - **6-digit PIN (optional):** asked before anyone can open ConvenLock, turn it off or quit it.
+- **Intruder Photo (optional):** takes a photo when someone types a wrong PIN 3 times or fails the face check. It shows what they tried and when. Photos stay on your Mac and are deleted after 24 hours, unless you save them.
 - **Recent activity:** see each unlock, and why one failed.
 
 ## Install
@@ -37,6 +38,8 @@ You need macOS 14 or later, a camera and a microphone.
 > macOS warns you the first time, because ConvenLock is not registered with Apple. Close the warning, open **System Settings > Privacy & Security**, scroll down and click **Open Anyway**.
 
 ## Set up
+
+Click **See what it can do** on the Home tab for a tour of the whole app in seven short pages. Every feature in ConvenLock has a **How it works** button that explains it, and what happens if someone tries to get around it.
 
 A guide opens the first time and takes about two minutes. macOS asks a few questions on the way. **Click Allow each time, and choose Always Allow whenever you see it.** A small hint in the ConvenLock window shows which button to click.
 
@@ -72,13 +75,13 @@ Type a phrase of two or more everyday English words, like "please lock the mac".
 | To | Do this |
 |---|---|
 | **Lock** | Pause, say your phrase, then pause again |
-| **Lock with a shortcut** | Choose it next to **Listen** in the **Face & Voice** tab. Then press **Control + Option + V** and say your phrase |
+| **Lock with a shortcut** | Choose it next to **Listen** in the **Lock & Unlock** tab. Then press **Control + Option + V** and say your phrase |
 | **Unlock** | Look at the camera and hold your gesture. With face only, press any key first |
 | **Turn off** | Click the lock icon in the menu bar, then **Disable** |
 
 ### Lock an app
 
-In the **Apps** tab, click **Add App…** and choose one. Set a 6-digit PIN if you don't have one yet. An app locks again when you quit it, leave it for 5 minutes, or unlock your Mac without your face.
+In the **App Lock** tab, click **Add App…** and choose one. Set a 6-digit PIN if you don't have one yet. An app locks again when you quit it, leave it for 5 minutes, or unlock your Mac without your face.
 
 App Lock keeps friends and family out. It is not strong security: notifications can still show, and someone who knows Macs very well can still get around it.
 
@@ -120,25 +123,25 @@ Use everyday words, pause before and after the phrase, and turn down music or TV
 <details>
 <summary><b>I forgot my PIN. What now?</b></summary>
 
-Click **Forgot PIN?** and confirm with Touch ID or your Mac password. Then set a new PIN in **Settings**. If someone force quits ConvenLock while a PIN is set, your Mac locks and ConvenLock starts again.
+Click **Forgot PIN?** and confirm with Touch ID or your Mac password. Then set a new PIN in **PIN & Settings**. If someone force quits ConvenLock while a PIN is set, your Mac locks and ConvenLock starts again.
 </details>
 
 <details>
 <summary><b>I changed my Mac password. What now?</b></summary>
 
-Open ConvenLock and save the new one next to **Mac password** in the **Face & Voice** tab.
+Open ConvenLock and save the new one next to **Mac password** in the **Lock & Unlock** tab.
 </details>
 
 <details>
 <summary><b>How do I update it?</b></summary>
 
-ConvenLock asks GitHub once a day for the newest version number. When there is one, the app and its lock icon menu show a button that opens the download page. Install it like the first time. macOS will ask for the permissions again. You can turn the check off in **Settings**.
+ConvenLock asks GitHub once a day for the newest version number. When there is one, the app and its lock icon menu show a button that opens the download page. Install it like the first time. macOS will ask for the permissions again. You can turn the check off in **PIN & Settings**.
 </details>
 
 <details>
 <summary><b>How do I remove it?</b></summary>
 
-In ConvenLock, click **Erase…** in **Settings** to delete your saved data. Quit the app, then move it to the Trash.
+In ConvenLock, click **Erase…** in **PIN & Settings** to delete your saved data. Quit the app, then move it to the Trash.
 </details>
 
 <details>
