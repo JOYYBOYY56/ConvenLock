@@ -20,6 +20,9 @@ Made by **Manav Swarnkar**
 - **Face unlock:** use your face only, or add a gesture with one or two hands.
 - **Private:** your face, voice and password stay on your Mac.
 - **Light on battery:** it checks only loudness until someone speaks, and stops when your Mac is locked or its screen is off. For the least battery use, choose the shortcut instead.
+- **Usage tab:** see what is on right now and an estimate of the battery it uses.
+- **App Lock:** choose apps that open only with your face and gesture, or your PIN. The camera turns on only when you open one.
+- **6-digit PIN (optional):** asked before anyone can open ConvenLock, turn it off or quit it.
 - **Recent activity:** see each unlock, and why one failed.
 
 ## Install
@@ -35,7 +38,7 @@ You need macOS 14 or later, a camera and a microphone.
 
 ## Set up
 
-A guide opens the first time and takes about two minutes. macOS asks a few questions on the way. **Click Allow each time, and choose Always Allow whenever you see it.** A small hint on screen shows which button to click.
+A guide opens the first time and takes about two minutes. macOS asks a few questions on the way. **Click Allow each time, and choose Always Allow whenever you see it.** A small hint in the ConvenLock window shows which button to click.
 
 ### 1. Save your face
 
@@ -62,16 +65,22 @@ Turn on the switch next to **ConvenLock**.
 
 ### 3. Teach it your voice
 
-Type a phrase of two or more everyday English words, like "lock my mac". Avoid names and rare words like Jarvis or Omega, because they are often heard wrong. Click **Teach My Voice**. Allow the microphone and speech recognition, then click **Record** and say your phrase. Do this five times.
+Type a phrase of two or more everyday English words, like "please lock the mac". Avoid names and rare words like Jarvis or Omega, because they are often heard wrong. Click **Teach My Voice**. Allow the microphone and speech recognition, then click **Record** and say your phrase. Do this five times.
 
 ## Use it
 
 | To | Do this |
 |---|---|
 | **Lock** | Pause, say your phrase, then pause again |
-| **Lock with a shortcut** | Choose it next to **Listen** in ConvenLock. Then press **Control + Option + V** and say your phrase |
+| **Lock with a shortcut** | Choose it next to **Listen** in the **Face & Voice** tab. Then press **Control + Option + V** and say your phrase |
 | **Unlock** | Look at the camera and hold your gesture. With face only, press any key first |
 | **Turn off** | Click the lock icon in the menu bar, then **Disable** |
+
+### Lock an app
+
+In the **Apps** tab, click **Add App…** and choose one. Set a 6-digit PIN if you don't have one yet. An app locks again when you quit it, leave it for 5 minutes, or unlock your Mac without your face.
+
+App Lock keeps friends and family out. It is not strong security: notifications can still show, and someone who knows Macs very well can still get around it.
 
 > [!WARNING]
 > ConvenLock is for convenience, not strong security. A photo, video or recording may fool it, and face only is the weakest option. Keep your password and Touch ID as a backup.
@@ -109,15 +118,27 @@ Use everyday words, pause before and after the phrase, and turn down music or TV
 </details>
 
 <details>
+<summary><b>I forgot my PIN. What now?</b></summary>
+
+Click **Forgot PIN?** and confirm with Touch ID or your Mac password. Then set a new PIN in **Settings**. If someone force quits ConvenLock while a PIN is set, your Mac locks and ConvenLock starts again.
+</details>
+
+<details>
 <summary><b>I changed my Mac password. What now?</b></summary>
 
-Open ConvenLock and save the new one next to **Mac password**.
+Open ConvenLock and save the new one next to **Mac password** in the **Face & Voice** tab.
+</details>
+
+<details>
+<summary><b>How do I update it?</b></summary>
+
+ConvenLock asks GitHub once a day for the newest version number. When there is one, the app and its lock icon menu show a button that opens the download page. Install it like the first time. macOS will ask for the permissions again. You can turn the check off in **Settings**.
 </details>
 
 <details>
 <summary><b>How do I remove it?</b></summary>
 
-In ConvenLock, click **Erase…** under Options to delete your saved data. Quit the app, then move it to the Trash.
+In ConvenLock, click **Erase…** in **Settings** to delete your saved data. Quit the app, then move it to the Trash.
 </details>
 
 <details>
