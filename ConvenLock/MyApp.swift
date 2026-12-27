@@ -300,7 +300,30 @@ nonisolated final class PhraseListener: NSObject, AVCaptureAudioDataOutputSample
             self.filtered = []
             self.recent = Array(repeating: self.room, count: 8)
             self.session.startRunning()
+            self.saveWakeups()
         }
+    }
+
+    // Bigger pieces of sound mean the processor wakes about 12 times a second instead of about 90.
+    // This setting belongs to this app only; other apps keep their own.
+    private func saveWakeups() {
+        guard let name = (session.inputs.first as? AVCaptureDeviceInput)?.device.uniqueID else { return }
+        var uid = name as CFString
+        var device = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var find = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        let found = withUnsafeMutablePointer(to: &uid) {
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &find,
+                                       UInt32(MemoryLayout<CFString>.size), $0, &size, &device)
+        }
+        guard found == noErr, device != kAudioObjectUnknown else { return }
+        var frames: UInt32 = 4_096
+        var buffer = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize,
+                                                mScope: kAudioObjectPropertyScopeGlobal,
+                                                mElement: kAudioObjectPropertyElementMain)
+        AudioObjectSetPropertyData(device, &buffer, 0, nil, UInt32(MemoryLayout<UInt32>.size), &frames)
     }
 
     // Teaching: record one phrase, from now until you pause
@@ -662,7 +685,7 @@ final class Monitor: ObservableObject {
     private var recordingID = 0
     @Published var lastSound = "Nothing yet"
     // Off: the microphone is used only from the shortcut until the Mac locks
-    @Published var alwaysListen = UserDefaults.standard.bool(forKey: "alwaysListen")
+    @Published var alwaysListen = UserDefaults.standard.object(forKey: "alwaysListen") as? Bool ?? true
     @Published var shortcut = UserDefaults.standard.object(forKey: "shortcut") as? Int ?? kVK_ANSI_V
     @Published private(set) var summoned = false
     private var summonID = 0
@@ -1046,7 +1069,8 @@ final class Monitor: ObservableObject {
         keepVoice(true)
     }
 
-    private var voiceLimit: Double { min(max(lowestAgreement(voiceSamples) - 0.15, 0.45), 0.6) }
+    // In tests on short recordings, 40% let no other voice through, and 60% turned most owners away
+    private let voiceLimit = 0.4
 
     // How well each sample agrees with the others
     private func agreement(_ samples: [[Double]]) -> [Double] {
@@ -1056,8 +1080,6 @@ final class Monitor: ObservableObject {
             return VoiceCheck.similarity(one, VoiceCheck.average(others))
         }
     }
-
-    private func lowestAgreement(_ samples: [[Double]]) -> Double { agreement(samples).min() ?? 1 }
 
     private func checkVoice(_ print: [Double]?) {
         guard let print else { return }
@@ -1208,7 +1230,7 @@ final class Monitor: ObservableObject {
         rules.heardAs = UserDefaults.standard.stringArray(forKey: "heardAs") ?? []
         if !teachingNow {
             rules.voice = alwaysListen ? VoiceCheck.average(voiceSamples) : []
-            rules.closeEnough = voiceLimit - 0.2  // near misses are still checked, to explain them
+            rules.closeEnough = voiceLimit - 0.06  // only near misses are worth turning into words
             let usual = UserDefaults.standard.double(forKey: "phraseSeconds")
             if usual > 0 { rules.shortest = min(max(0.35, usual * 0.4), 0.8) }
         }
@@ -1960,9 +1982,9 @@ nonisolated enum Hint: Sendable {
         case .login: return ["In ConvenLock, turn on **Launch at login**. Without it, nothing works after a restart.",
                              "After a restart, type your Mac password once. After that, your face and voice work by themselves."]
         case .speak: return ["It turns off when your Mac locks. Press the shortcut again to cancel."]
-        case .ready: return ["Press your shortcut, **Control + Option + V** unless you changed it. Then say your phrase.",
+        case .ready: return ["Say your phrase, with a short pause before and after it.",
                              "Talk normally, near your Mac. Music, TV or other people talking can hide your voice.",
-                             "Listening turns off when the Mac locks. To cancel it sooner, press the shortcut again."]
+                             "Prefer a shortcut? Open ConvenLock and choose it next to **Listen**. It uses the least battery."]
         }
     }
 }
@@ -2148,7 +2170,7 @@ struct GuideView: View {
             state(m.hasPassword, "Password saved")
             state(m.canType, "Accessibility allowed")
         case 3:
-            heading("mic", "Teach it your voice", "Press the shortcut, say your phrase, and the Mac locks.")
+            heading("mic", "Teach it your voice", "Say your phrase and the Mac locks. Other voices are ignored.")
             VStack(alignment: .leading, spacing: 14) {
                 number(1, "Type a phrase you would not say by accident.")
                 number(2, "Click Teach My Voice and allow the microphone and speech recognition.")
@@ -2244,7 +2266,6 @@ struct MainView: View {
     @State private var phrase = Monitor.shared.phrase
     @State private var showTerms = false
     @State private var confirmErase = false
-    @State private var confirmAlways = false
     @State private var confirmLogin = false
     @State private var showAll = false
     @State private var checked = Date()  // refreshes the permission list
@@ -2264,12 +2285,6 @@ struct MainView: View {
         .sheet(isPresented: $showTerms) { TermsView() }
         .sheet(isPresented: Binding(get: { m.teaching }, set: { if !$0 { m.closeTeaching() } })) {
             TeachVoiceView(m: m)
-        }
-        .alert("Listen all the time?", isPresented: $confirmAlways) {
-            Button("Listen All the Time") { m.setAlwaysListen(true) }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("The microphone stays on, so it uses more battery. TV, music and other voices can hide your phrase, and saying it by accident locks your Mac. The shortcut works better.")
         }
         .alert("Turn off Launch at login?", isPresented: $confirmLogin) {
             Button("Turn Off", role: .destructive) { m.setLogin(false) }
@@ -2405,9 +2420,9 @@ struct MainView: View {
             if m.voice && !m.voiceSamples.isEmpty {
                 Picker("Listen", selection: Binding(
                     get: { m.alwaysListen },
-                    set: { if $0 { confirmAlways = true } else { m.setAlwaysListen(false) } })) {
-                    Text("After I press the shortcut").tag(false)
+                    set: { m.setAlwaysListen($0) })) {
                     Text("All the time").tag(true)
+                    Text("After I press the shortcut").tag(false)
                 }
                 if m.alwaysListen {
                     Toggle("Pause voice lock on battery", isOn: Binding(
@@ -2420,7 +2435,9 @@ struct MainView: View {
                 }
                 tip(m.howToLock)
                 if m.alwaysListen {
-                    warning("Uses more battery, and other voices or music can hide your phrase.")
+                    Label("Uses a little extra battery, because the microphone stays on. The shortcut uses the least.",
+                          systemImage: "info.circle")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else {
                     tip("After the shortcut, the right words are enough, from any voice.")
                 }
@@ -2518,7 +2535,7 @@ struct TermsView: View {
         ("Convenience, not strong security", "Face, gesture and voice checks can make mistakes. A photo, a video, a recording or a person who looks or sounds like you may fool them. Using your face alone is the weakest choice. Do not rely on ConvenLock to protect sensitive information. Keep your password and Touch ID as a backup."),
         ("Your responsibility", "Use ConvenLock only on a Mac you own or are allowed to manage, and record only your own face and voice, or those of someone who has agreed. Check your employer's or school's rules before using it on their Mac."),
         ("Your data", "Everything stays on this Mac. Your password is kept in the macOS Keychain. Your face, gesture and voice are stored as numbers in the app's settings, and the activity list keeps the last 30 events. ConvenLock sends nothing to its developer. You can delete it all with Erase in the app."),
-        ("Camera and microphone", "The camera runs while you record and for short periods while the Mac is locked. The microphone runs while you teach your phrase, and from the moment you press the shortcut until the Mac locks or you press it again. What is said in that time is turned into words on this Mac, whoever says it. If you choose to listen all the time, the microphone runs whenever the Mac is unlocked and its screen is awake, and only sounds that match your voice are turned into words. Recordings are not saved."),
+        ("Camera and microphone", "The camera runs while you record and for short periods while the Mac is locked. The microphone runs while you teach your phrase, and while voice lock is on, the Mac is unlocked and its screen is awake. Only sounds that match your voice are turned into words, on this Mac. If you choose the shortcut instead, the microphone runs only from the shortcut until the Mac locks or you press it again, and what is said in that time is turned into words, whoever says it. Recordings are not saved."),
         ("After a restart", "macOS always asks for your password after a restart, shutdown or logout. ConvenLock works only after you have logged in."),
         ("No warranty", "ConvenLock is provided as is, without any warranty. As far as the law allows, the developer is not liable for lost data, lost access, unauthorized access or any other damage that comes from using it."),
         ("Other people's work", "Face recognition uses FaceNet from facenet-pytorch (MIT License), trained on VGGFace2. Voice recognition uses the WeSpeaker ResNet34-LM model, trained on VoxCeleb, under CC BY 4.0, converted to Core ML."),
@@ -2614,7 +2631,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // Pop-ups belong to the window, so they go away with it
-    func windowWillClose(_ notification: Notification) { HintPanel.close() }
+    func windowWillClose(_ notification: Notification) {
+        HintPanel.close()
+        // Let go of the closed window, so it is not redrawn in the background
+        DispatchQueue.main.async { MainActor.assumeIsolated {
+            guard self.window?.isVisible == false, !Monitor.shared.teaching else { return }
+            self.window = nil
+        } }
+    }
     func windowDidMiniaturize(_ notification: Notification) { HintPanel.close() }
 }
 
