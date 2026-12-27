@@ -12,8 +12,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# An older ConvenLock disk may still be open, so eject it first
+for disk in /Volumes/ConvenLock*; do
+  if [ -d "$disk" ]; then
+    echo "Ejecting $disk"
+    hdiutil detach "$disk" -force -quiet || true
+  fi
+done
 if [ -e /Volumes/ConvenLock ]; then
-  echo "Eject the open ConvenLock disk first, then run this again."
+  echo "The ConvenLock disk could not be ejected. Close its window, then run this again."
   exit 1
 fi
 
