@@ -6,7 +6,7 @@
 
 **Lock your Mac with your voice. Unlock it with your face.**
 
-[Download](../../releases/latest) · [Set up](#set-up) · [Questions](#questions) · [License](#license)
+[Download](../../releases/latest) · [What it does](#what-it-does) · [Set up](#set-up) · [Questions](#questions) · [License](#license)
 
 <img src="docs/images/welcome.png" width="440" alt="The ConvenLock welcome screen">
 
@@ -14,19 +14,42 @@ Made by **Manav Swarnkar**
 
 </div>
 
-## Features
+## What it does
 
-- **Voice Lock:** say your own phrase and your Mac locks. A voice can only lock your Mac, never open it.
-- **Face Unlock:** use your face only, or add a gesture with one or two hands. It opens your Mac and your locked apps.
-- **Private:** your face, voice and password stay on your Mac.
-- **Light on battery:** it checks only loudness until someone speaks, and stops when your Mac is locked or its screen is off. For the least battery use, choose the shortcut instead.
-- **Battery Usage:** an estimate of the battery it uses. The button is in **Voice Lock**.
-- **App Lock:** choose apps that open only with your face and gesture, or your PIN. An app locks again when you quit or hide it, close its last window or leave it for 5 minutes.
-- **PIN (optional):** six numbers, asked before anyone can open ConvenLock, turn it off or quit it.
-- **Force-quit protection:** with a PIN set, your Mac locks if someone force quits ConvenLock.
-- **Intruder Photo (optional):** takes a photo when someone types a wrong PIN 3 times or fails the face check. It shows what they tried and when. Photos stay on your Mac and are deleted after 24 hours, unless you save them.
-- **History:** see each lock, unlock and opened app, and why an unlock failed. It deletes itself after 12 hours, except what you save.
-- **Your colors:** the buttons and icons follow your Mac's accent color, in dark and light mode.
+| | |
+|---|---|
+| **Voice Lock** | Say your own phrase and your Mac locks. A voice can only lock it, never open it. |
+| **Face Unlock** | Look at the camera and your Mac opens. Add a gesture with one or two hands to make it harder to fool. |
+| **App Lock** | Choose apps that open only with your face and gesture, or your PIN. |
+| **PIN** | Six numbers, asked before anyone can open ConvenLock, turn it off or quit it. |
+| **Intruder Photo** | Takes a photo of people who try to get in, with the time and what they tried. |
+| **Force-quit protection** | With a PIN set, your Mac locks if someone force quits ConvenLock. |
+| **History** | Every lock, unlock and opened app, and why an unlock failed. |
+
+Intruder Photo and the PIN are optional. The app follows your Mac's accent color, in dark and light mode.
+
+### If someone tries to get in
+
+| They | ConvenLock |
+|---|---|
+| Type a wrong PIN | Takes a photo each time, if Intruder Photo is on |
+| Type 5 wrong PINs | Turns off the PIN box for 30 seconds. Each locked app counts on its own |
+| Show the wrong face to a locked app | Takes a photo, if Intruder Photo is on, and tries again after 30 seconds. Your PIN still works |
+| Show your face with the wrong gesture | Keeps the app locked and tries again after 10 seconds |
+| Open an app you left open | Hides the app after 5 minutes in the background and asks again |
+| Force quit ConvenLock | Locks your Mac and starts again |
+
+### Private and light
+
+- Your face, voice, password and photos stay on your Mac. ConvenLock sends nothing to its developer.
+- History and photos delete themselves after 12 hours, unless you click **Save**.
+- It checks only loudness until someone speaks, and stops when your Mac is locked or its screen is off. **Battery Usage** in **Voice Lock** shows an estimate. For the least battery use, choose the shortcut.
+
+## New in 1.29
+
+- A new design: one page, and every feature opens as a pop-up
+- App Lock, PIN, Intruder Photo, Force-quit protection and Battery Usage
+- A 30-second tour of the whole app
 
 ## Install
 
@@ -79,15 +102,30 @@ Type a phrase of two or more everyday English words, like "please lock the mac".
 | **Lock** | Pause, say your phrase, then pause again |
 | **Lock with a shortcut** | Choose it next to **Listen** in **Voice Lock**. Then press **Control + Option + V** and say your phrase |
 | **Unlock** | Look at the camera and hold your gesture. With face only, press any key first |
+| **Open a locked app** | Look at the camera and hold your gesture, or type your PIN |
+| **See who tried** | Open **Intruder Photo** or **History** |
 | **Turn off** | Click the lock icon in the menu bar, then **Disable** |
 
 ### Lock an app
 
 Click **App Lock**, then **Choose Apps…**, and turn on the apps to lock. Set a 6-digit PIN if you don't have one yet. An app locks again when you quit or hide it, close its last window, leave it for 5 minutes, or open your Mac without your face.
 
+If only your gesture is wrong, the camera tries again after 10 seconds. If the face is wrong, it tries again after 30 seconds. You can type your PIN at any time.
+
 Websites you saved as apps, such as Chrome shortcuts, are in the list too if they open in their own window. One that opens as a normal tab can't be locked alone, so lock the browser instead.
 
 App Lock keeps friends and family out. It is not strong security: notifications can still show, and someone who knows Macs very well can still get around it.
+
+### See who tried to get in
+
+Turn on **Intruder Photo**. It takes a photo after every wrong PIN, whoever types it, and after a failed face check. What happened, the date and the time are written on the photo.
+
+Photos delete themselves after 12 hours. To keep one, click **Save…** and choose:
+
+- **Keep in ConvenLock:** it stays in the app until you delete it.
+- **Download…:** makes a file that you can send to people.
+
+Tell people who share your Mac that you use it, and check your local rules about taking photos of others.
 
 > [!WARNING]
 > ConvenLock is for convenience, not strong security. A photo, video or recording may fool it, and face only is the weakest option. Keep your password and Touch ID as a backup.
@@ -151,7 +189,7 @@ In ConvenLock, click **Erase…** in **App settings** to delete your saved data.
 <details>
 <summary><b>Which Macs has it been tested on?</b></summary>
 
-This is an early version, tested on one Apple M5 Mac. If something doesn't work on yours, click **Contact Support** in the app, or open an issue here.
+This is an early version, tested on one Apple M5 Mac. If something doesn't work on yours, click **Contact Support** in the app, then **Mail Me**. You can write from any email. Or open an issue here.
 </details>
 
 ## Build from source

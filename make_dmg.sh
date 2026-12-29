@@ -46,9 +46,27 @@ xcodebuild -project ConvenLock.xcodeproj -scheme ConvenLock -configuration Relea
 # The first time, macOS asks to use the key: type your Mac password and click Always Allow.
 app="$work/build/Build/Products/Release/ConvenLock.app"
 key="$(security find-identity -p codesigning | awk '/"ConvenLock Signing"/ {print $2; exit}')"
+# Without these two rights, macOS blocks the camera and microphone even when their switches are on
+rights="$work/rights.plist"
+cat > "$rights" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.device.camera</key><true/>
+  <key>com.apple.security.device.audio-input</key><true/>
+</dict>
+</plist>
+PLIST
+codesign --force --sign "${key:--}" --timestamp=none --options runtime --entitlements "$rights" \
+  --preserve-metadata=identifier "$app"
+codesign --verify --strict "$app"
+signed="$(codesign -d --entitlements - --xml "$app" 2>/dev/null)"
+if [[ "$signed" != *device.camera* || "$signed" != *device.audio-input* ]]; then
+  echo "The camera or microphone right is missing, so this version would not work. Stopped."
+  exit 1
+fi
 if [ -n "$key" ]; then
-  codesign --force --sign "$key" --timestamp=none --preserve-metadata=identifier,entitlements,flags "$app"
-  codesign --verify --strict "$app"
   echo "Signed with ConvenLock Signing"
 else
   echo "WARNING: the ConvenLock Signing certificate was not found in Keychain Access."
