@@ -39,10 +39,24 @@ fi
 
 echo "Building ConvenLock..."
 xcodebuild -project ConvenLock.xcodeproj -scheme ConvenLock -configuration Release \
-  -destination "generic/platform=macOS" -derivedDataPath "$work/build" -quiet build
+  -destination "generic/platform=macOS" -derivedDataPath "$work/build" \
+  CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO -quiet build
+
+# Sign every version with the same certificate, so macOS keeps the permissions after an update.
+# The first time, macOS asks to use the key: type your Mac password and click Always Allow.
+app="$work/build/Build/Products/Release/ConvenLock.app"
+key="$(security find-identity -p codesigning | awk '/"ConvenLock Signing"/ {print $2; exit}')"
+if [ -n "$key" ]; then
+  codesign --force --sign "$key" --timestamp=none --preserve-metadata=identifier,entitlements,flags "$app"
+  codesign --verify --strict "$app"
+  echo "Signed with ConvenLock Signing"
+else
+  echo "WARNING: the ConvenLock Signing certificate was not found in Keychain Access."
+  echo "This version works, but macOS will ask for every permission again after the update."
+fi
 
 mkdir -p "$work/disk/.background"
-ditto "$work/build/Build/Products/Release/ConvenLock.app" "$work/disk/ConvenLock.app"
+ditto "$app" "$work/disk/ConvenLock.app"
 cp docs/dmg-background.png "$work/disk/.background/background.png"
 ln -s /Applications "$work/disk/Applications"
 

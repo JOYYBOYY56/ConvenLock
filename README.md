@@ -16,15 +16,17 @@ Made by **Manav Swarnkar**
 
 ## Features
 
-- **Voice lock:** say your own phrase and your Mac locks. It checks that the voice is yours.
-- **Face unlock:** use your face only, or add a gesture with one or two hands.
+- **Voice Lock:** say your own phrase and your Mac locks. A voice can only lock your Mac, never open it.
+- **Face Unlock:** use your face only, or add a gesture with one or two hands. It opens your Mac and your locked apps.
 - **Private:** your face, voice and password stay on your Mac.
 - **Light on battery:** it checks only loudness until someone speaks, and stops when your Mac is locked or its screen is off. For the least battery use, choose the shortcut instead.
-- **Usage Details:** an estimate of the battery it uses. The button is at the bottom of the window.
-- **App Lock:** choose apps that open only with your face and gesture, or your PIN. The camera turns on only when you open one.
-- **6-digit PIN (optional):** asked before anyone can open ConvenLock, turn it off or quit it.
+- **Battery Usage:** an estimate of the battery it uses. The button is in **Voice Lock**.
+- **App Lock:** choose apps that open only with your face and gesture, or your PIN. An app locks again when you quit or hide it, close its last window or leave it for 5 minutes.
+- **PIN (optional):** six numbers, asked before anyone can open ConvenLock, turn it off or quit it.
+- **Force-quit protection:** with a PIN set, your Mac locks if someone force quits ConvenLock.
 - **Intruder Photo (optional):** takes a photo when someone types a wrong PIN 3 times or fails the face check. It shows what they tried and when. Photos stay on your Mac and are deleted after 24 hours, unless you save them.
-- **Recent activity:** see each unlock, and why one failed.
+- **History:** see each lock, unlock and opened app, and why an unlock failed. It deletes itself after 12 hours, except what you save.
+- **Your colors:** the buttons and icons follow your Mac's accent color, in dark and light mode.
 
 ## Install
 
@@ -39,7 +41,7 @@ You need macOS 14 or later, a camera and a microphone.
 
 ## Set up
 
-Click **See what it can do** on the Home tab for a tour of the whole app in seven short pages. Every feature in ConvenLock has a **How it works** button that explains it, and what happens if someone tries to get around it.
+A 30-second tour shows the whole app the first time. To see it again, open **App settings** and click **Show Tour**. Click any feature to read what it does, what happens if someone tries to get around it, and its limit.
 
 A guide opens the first time and takes about two minutes. macOS asks a few questions on the way. **Click Allow each time, and choose Always Allow whenever you see it.** A small hint in the ConvenLock window shows which button to click.
 
@@ -75,13 +77,15 @@ Type a phrase of two or more everyday English words, like "please lock the mac".
 | To | Do this |
 |---|---|
 | **Lock** | Pause, say your phrase, then pause again |
-| **Lock with a shortcut** | Choose it next to **Listen** in the **Lock & Unlock** tab. Then press **Control + Option + V** and say your phrase |
+| **Lock with a shortcut** | Choose it next to **Listen** in **Voice Lock**. Then press **Control + Option + V** and say your phrase |
 | **Unlock** | Look at the camera and hold your gesture. With face only, press any key first |
 | **Turn off** | Click the lock icon in the menu bar, then **Disable** |
 
 ### Lock an app
 
-In the **App Lock** tab, click **Add App…** and choose one. Set a 6-digit PIN if you don't have one yet. An app locks again when you quit it, leave it for 5 minutes, or unlock your Mac without your face.
+Click **App Lock**, then **Choose Apps…**, and turn on the apps to lock. Set a 6-digit PIN if you don't have one yet. An app locks again when you quit or hide it, close its last window, leave it for 5 minutes, or open your Mac without your face.
+
+Websites you saved as apps, such as Chrome shortcuts, are in the list too if they open in their own window. One that opens as a normal tab can't be locked alone, so lock the browser instead.
 
 App Lock keeps friends and family out. It is not strong security: notifications can still show, and someone who knows Macs very well can still get around it.
 
@@ -123,31 +127,31 @@ Use everyday words, pause before and after the phrase, and turn down music or TV
 <details>
 <summary><b>I forgot my PIN. What now?</b></summary>
 
-Click **Forgot PIN?** and confirm with Touch ID or your Mac password. Then set a new PIN in **PIN & Settings**. If someone force quits ConvenLock while a PIN is set, your Mac locks and ConvenLock starts again.
+Click **Forgot PIN?** and confirm with Touch ID or your Mac password. Then set a new one in **PIN**. If someone force quits ConvenLock while a PIN is set, your Mac locks and ConvenLock starts again.
 </details>
 
 <details>
 <summary><b>I changed my Mac password. What now?</b></summary>
 
-Open ConvenLock and save the new one next to **Mac password** in the **Lock & Unlock** tab.
+Open ConvenLock and save the new one in **Mac password**.
 </details>
 
 <details>
 <summary><b>How do I update it?</b></summary>
 
-ConvenLock asks GitHub once a day for the newest version number. When there is one, the app and its lock icon menu show a button that opens the download page. Install it like the first time. macOS will ask for the permissions again. You can turn the check off in **PIN & Settings**.
+ConvenLock asks GitHub once a day for the newest version number. When there is one, the app and its lock icon menu show a button that opens the download page. Install it like the first time. When you move from version 1.28 or older, macOS asks for the permissions once more. You can turn the check off in **App settings**.
 </details>
 
 <details>
 <summary><b>How do I remove it?</b></summary>
 
-In ConvenLock, click **Erase…** in **PIN & Settings** to delete your saved data. Quit the app, then move it to the Trash.
+In ConvenLock, click **Erase…** in **App settings** to delete your saved data. Quit the app, then move it to the Trash.
 </details>
 
 <details>
 <summary><b>Which Macs has it been tested on?</b></summary>
 
-This is an early version, tested on one Apple M5 Mac. If something doesn't work on yours, please open an issue.
+This is an early version, tested on one Apple M5 Mac. If something doesn't work on yours, click **Contact Support** in the app, or open an issue here.
 </details>
 
 ## Build from source
