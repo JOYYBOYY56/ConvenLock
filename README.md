@@ -45,7 +45,7 @@ Intruder Photo and the PIN are optional. The app follows your Mac's accent color
 - History and photos delete themselves after 12 hours, unless you click **Save**.
 - It checks only loudness until someone speaks, and stops when your Mac is locked or its screen is off. **Battery Usage** in **Voice Lock** shows an estimate. For the least battery use, choose the shortcut.
 
-## New in 1.29
+## New in 2.0
 
 - A new design: one page, and every feature opens as a pop-up
 - App Lock, PIN, Intruder Photo, Force-quit protection and Battery Usage
