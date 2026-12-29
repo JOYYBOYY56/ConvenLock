@@ -763,12 +763,11 @@ struct Theme {
         return (max(x, y) + 0.05) / (min(x, y) + 0.05)
     }
 
-    // The accent color, made lighter or darker until it is easy to read
-    private var readable: RGB {
-        let back: RGB = dark ? (0.23, 0.21, 0.23) : (0.945, 0.945, 0.945)
-        let end: RGB = dark ? (1, 1, 1) : (0, 0, 0)
-        var color = dark ? Self.mix(accent, end, 0.15) : accent
-        for step in 1...40 where Self.contrast(color, back) < (dark ? 5.5 : 5) {
+    // The Mac's own accent color. It changes only where it would be hard to see, such as yellow on white.
+    private func readable(_ least: Double) -> RGB {
+        let back = Self.gray(dark ? 0.215 : 0.95), end = Self.gray(dark ? 1 : 0)
+        var color = accent
+        for step in 1...40 where Self.contrast(color, back) < least {
             color = Self.mix(accent, end, Double(step) / 40)
         }
         return color
@@ -780,9 +779,11 @@ struct Theme {
 
     var ink: Color { Self.color(inkColor) }
     var soft: Color { Self.color(softColor) }
-    var tint: Color { Self.color(readable) }
-    var onTint: Color { Self.color(dark ? Self.hsb(deep, 0.6 * strength, 0.12) : (1, 1, 1)) }
-    var name: Color { Self.color(Self.mix(readable, softColor, dark ? 0.5 : 0.45)) }
+    var tint: Color { Self.color(readable(3)) }    // icons, buttons and the name
+    var link: Color { Self.color(readable(4.5)) }  // small words
+    var onTint: Color {
+        Self.color(Self.contrast((1, 1, 1), readable(3)) >= 2.8 ? (1, 1, 1) : Self.hsb(deep, 0.6 * strength, 0.12))
+    }
     var base: Color { Self.color(Self.gray(dark ? 0.09 : 0.945)) }
     var card: Color { Self.color(Self.gray(dark ? 0.16 : 1)) }
     var line: Color { Self.color(Self.gray(dark ? 0.26 : 0.88)) }
@@ -3673,7 +3674,7 @@ struct MainView: View {
             : !m.voice || m.voiceSamples.isEmpty ? "Lock it when you leave"
             : m.alwaysListen ? "Say your phrase when you leave" : "Press \(m.shortcutName) and say your phrase when you leave"
         return VStack(spacing: 0) {
-            LogoLock().stroke(style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+            LogoLock().stroke(t.tint, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
                 .frame(width: 36, height: 50).opacity(m.enabled ? 1 : 0.45)
                 .padding(.top, 20).padding(.bottom, 11)
                 .accessibilityHidden(true)
@@ -3761,7 +3762,7 @@ struct MainView: View {
             Button { open(.maker) } label: {
                 VStack(spacing: 2) {
                     Text("Made by").font(.system(size: 12.5)).foregroundStyle(t.soft)
-                    Text("Manav Swarnkar").font(.system(size: 18.5, weight: .medium)).foregroundStyle(t.name)
+                    Text("Manav Swarnkar").font(.system(size: 18.5, weight: .medium)).foregroundStyle(t.tint)
                 }
                 .contentShape(Rectangle())
             }
@@ -3786,9 +3787,9 @@ struct MainView: View {
                     case .on: Text("On").foregroundStyle(t.good)
                     case .saved: Text("Saved").foregroundStyle(t.good)
                     case .off: Text("Off").foregroundStyle(t.soft)
-                    case .setUp: Text("Set up").foregroundStyle(t.tint)
+                    case .setUp: Text("Set up").foregroundStyle(t.link)
                     case .waiting: Text("Not finished").foregroundStyle(t.warn)
-                    case .update: Text("Update").foregroundStyle(t.tint)
+                    case .update: Text("Update").foregroundStyle(t.link)
                     case .photos(let count): Text(count == 1 ? "1 photo" : "\(count) photos").foregroundStyle(t.warn)
                     case nil: EmptyView()
                     }
@@ -4388,10 +4389,11 @@ struct MakerNote: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Why I made this").font(.system(size: 19, weight: .semibold))
-            Text("Macs don't have Face ID. I really wanted it on mine, so I just made it myself.")
-            Text("Now I say my phrase and it locks. I come back, show my face, and it's open. No typing the password again and again.")
-            Text("I liked it a lot, so I'm giving it to everyone, for free. Try it once, you'll get it.")
-            Text("Manav Swarnkar").font(.system(size: 17, weight: .medium)).foregroundStyle(t.name).padding(.top, 4)
+            Text("So basically, Macs don't have Face ID. And I really wanted it on mine. So I just made it myself.")
+            Text("Now I just say my phrase and it locks. I come back, it sees my face, and it's open. I don't have to type my password again and again.")
+            Text("Then I thought, what about my apps? So I added a lock for them too, and a PIN. And if someone tries to get in, it can take their photo. So you'll know who it was.")
+            Text("I really liked it, so I'm giving it to everyone, for free. Just try it once, you'll get it.")
+            Text("Manav Swarnkar").font(.system(size: 17, weight: .medium)).foregroundStyle(t.tint).padding(.top, 4)
         }
         .font(.system(size: 14))
         .fixedSize(horizontal: false, vertical: true)
