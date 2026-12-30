@@ -6,7 +6,11 @@
 
 **Lock your Mac with your voice. Unlock it with your face.**
 
-[Download](../../releases/latest) · [What it does](#what-it-does) · [Set up](#set-up) · [Questions](#questions) · [License](#license)
+### [Download for Mac](../../releases/latest)
+
+Free. Needs macOS 14 or later, a camera and a microphone.
+
+[What it does](#what-it-does) · [Install](#install) · [Set up](#set-up) · [Questions](#questions) · [Found a bug?](#found-a-bug) · [Work with me](#work-with-me)
 
 <img src="docs/images/welcome.png" width="440" alt="The ConvenLock welcome screen">
 
@@ -28,17 +32,6 @@ Made by **Manav Swarnkar**
 
 Intruder Photo and the PIN are optional. The app follows your Mac's accent color, in dark and light mode.
 
-### If someone tries to get in
-
-| They | ConvenLock |
-|---|---|
-| Type a wrong PIN | Takes a photo each time, if Intruder Photo is on |
-| Type 5 wrong PINs | Turns off the PIN box for 30 seconds. Each locked app counts on its own |
-| Show the wrong face to a locked app | Takes a photo, if Intruder Photo is on, and tries again after 30 seconds. Your PIN still works |
-| Show your face with the wrong gesture | Keeps the app locked and tries again after 10 seconds |
-| Open an app you left open | Hides the app after 5 minutes in the background and asks again |
-| Force quit ConvenLock | Locks your Mac and starts again |
-
 ### Private and light
 
 - Your face, voice, password and photos stay on your Mac. ConvenLock sends nothing to its developer.
@@ -52,8 +45,6 @@ Intruder Photo and the PIN are optional. The app follows your Mac's accent color
 - A 30-second tour of the whole app
 
 ## Install
-
-You need macOS 14 or later, a camera and a microphone.
 
 1. Download `ConvenLock.dmg` from the [latest release](../../releases/latest).
 2. Open it and drag **ConvenLock** into **Applications**.
@@ -127,6 +118,17 @@ Photos delete themselves after 12 hours. To keep one, click **Save…** and choo
 
 Tell people who share your Mac that you use it, and check your local rules about taking photos of others.
 
+### If someone tries to get in
+
+| They | ConvenLock |
+|---|---|
+| Type a wrong PIN | Takes a photo each time, if Intruder Photo is on |
+| Type 5 wrong PINs | Turns off the PIN box for 30 seconds. Each locked app counts on its own |
+| Show the wrong face to a locked app | Takes a photo, if Intruder Photo is on, and tries again after 30 seconds. Your PIN still works |
+| Show your face with the wrong gesture | Keeps the app locked and tries again after 10 seconds |
+| Open an app you left open | Hides the app after 5 minutes in the background and asks again |
+| Force quit ConvenLock | Locks your Mac and starts again |
+
 > [!WARNING]
 > ConvenLock is for convenience, not strong security. A photo, video or recording may fool it, and face only is the weakest option. Keep your password and Touch ID as a backup.
 
@@ -192,6 +194,23 @@ In ConvenLock, click **Erase…** in **App settings** to delete your saved data.
 This is an early version, tested on one Apple M5 Mac. If something doesn't work on yours, click **Contact Support** in the app, then **Mail Me**. You can write from any email. Or open an issue here.
 </details>
 
+## Found a bug?
+
+Write to **[codinghahahahaahhaa@gmail.com](mailto:codinghahahahaahhaa@gmail.com?subject=ConvenLock%20bug)**, or open an issue here. Tell me your Mac model, your macOS version and what you did just before it happened. Never send your password or PIN. Ideas are welcome too.
+
+## Work with me
+
+I'm Manav, a Computer Science and AI student. I build websites and Mac apps. ConvenLock is one of them.
+
+Want a website or an app of your own, or need help with one? This is how it goes:
+
+1. **You tell me your idea.** What it should do, who it is for, and any site or app you like the feel of.
+2. **We agree on the plan.** What I will make, the price and the date, before any work starts.
+3. **I build it and show you.** You try it and tell me what to change.
+4. **It goes live when you say yes.**
+
+Write to **[manav.swarnkar.27@gmail.com](mailto:manav.swarnkar.27@gmail.com?subject=Work%20with%20me)**. A few lines about your idea are enough to start.
+
 ## Build from source
 
 Open `ConvenLock.xcodeproj` in Xcode 27 or later and press Run.
@@ -199,3 +218,11 @@ Open `ConvenLock.xcodeproj` in Xcode 27 or later and press Run.
 ## License
 
 The code is under the [MIT License](LICENSE). The face and voice models have [their own terms](THIRD_PARTY_NOTICES.md), and the face model is for non-commercial use only.
+
+---
+
+<div align="center">
+
+Made by **[Manav Swarnkar](https://github.com/JOYYBOYY56)**
+
+</div>
