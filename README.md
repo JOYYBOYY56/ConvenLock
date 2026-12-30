@@ -10,7 +10,9 @@
 
 Free. Needs macOS 14 or later, a camera and a microphone.
 
-[What it does](#what-it-does) · [Install](#install) · [Set up](#set-up) · [Questions](#questions) · [Found a bug?](#found-a-bug) · [Work with me](#work-with-me)
+[What it does](#what-it-does) · [Install](#install) · [Set up](#set-up) · [Questions](#questions)
+
+<a href="#work-with-me"><img src="docs/images/button-work.svg" height="44" alt="Work with me"></a>&nbsp;&nbsp;<a href="#found-a-bug"><img src="docs/images/button-bug.svg" height="44" alt="Report a bug"></a>
 
 <img src="docs/images/welcome.png" width="440" alt="The ConvenLock welcome screen">
 
@@ -19,6 +21,10 @@ Made by **Manav Swarnkar**
 </div>
 
 ## What it does
+
+<div align="center">
+<img src="docs/images/home.png" width="380" alt="The ConvenLock home page: Face Unlock, Voice Lock, App Lock, PIN, Intruder Photo and History on one page">
+</div>
 
 | | |
 |---|---|
