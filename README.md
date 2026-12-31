@@ -6,13 +6,11 @@
 
 **Lock your Mac with your voice. Unlock it with your face.**
 
-### [Download for Mac](../../releases/latest)
+<a href="../../releases/latest"><img src="docs/images/button-download.svg" height="44" alt="Download for Mac"></a>&nbsp;&nbsp;<a href="#work-with-me"><img src="docs/images/button-work.svg" height="44" alt="Work with me"></a>&nbsp;&nbsp;<a href="#found-a-bug"><img src="docs/images/button-bug.svg" height="44" alt="Report a bug"></a>
 
 Free. Needs macOS 14 or later, a camera and a microphone.
 
 [What it does](#what-it-does) · [Install](#install) · [Set up](#set-up) · [Questions](#questions)
-
-<a href="#work-with-me"><img src="docs/images/button-work.svg" height="44" alt="Work with me"></a>&nbsp;&nbsp;<a href="#found-a-bug"><img src="docs/images/button-bug.svg" height="44" alt="Report a bug"></a>
 
 <img src="docs/images/welcome.png" width="440" alt="The ConvenLock welcome screen">
 
